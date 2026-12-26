@@ -8,16 +8,16 @@ from aiogram.types import LabeledPrice, ReplyKeyboardMarkup, KeyboardButton
 from flask import Flask
 
 TOKEN = os.getenv("BOT_TOKEN")
-CREATOR_USERNAME = "Ghrfh4"   # без @
+CREATOR_USERNAME = "Ghrfh4"
+BOT_USERNAME = "Avtootvetchik_free_bot"
 
 SET_FILE = "settings.json"
 logging.basicConfig(level=logging.INFO)
-
 START_TIME = time.time()
 
 DEFAULT_SETTINGS = {
     "enabled": True,
-    "replies": [],          # автоответы, с нуля пусто
+    "replies": [],
     "users": {},
     "banned": [],
     "conns": {},
@@ -26,6 +26,7 @@ DEFAULT_SETTINGS = {
     "auto": {},
     "autochat": {},
     "hidden_groups": [],
+    "last_messages": {},
 }
 
 def load_settings():
@@ -55,11 +56,24 @@ def is_owner(m) -> bool:
 def owner_cb(c: types.CallbackQuery) -> bool:
     return (c.from_user.username or "").lower() == CREATOR_USERNAME.lower()
 
+def find_admin_id():
+    for uid, u in settings["users"].items():
+        if (u.get("username", "") or "").lower() == CREATOR_USERNAME.lower():
+            return int(uid)
+    return None
+
 async def try_delete(m: types.Message):
     try:
         await m.delete()
     except Exception:
         pass
+
+async def try_edit(m: types.Message, text: str):
+    try:
+        await m.edit_text(text)
+    except Exception:
+        await try_delete(m)
+        await m.answer(text)
 
 async def send_typing(chat_id, conn_id=None):
     try:
@@ -71,6 +85,7 @@ def remember_user(m):
     uid = str(m.from_user.id)
     u = settings["users"].get(uid, {"name": m.from_user.first_name, "count": 0})
     u["name"] = m.from_user.first_name
+    u["username"] = m.from_user.username or ""
     u["count"] = u.get("count", 0) + 1
     settings["users"][uid] = u
     save_settings()
@@ -88,6 +103,7 @@ GROUPS = {
             ("/help", "Показать список всех команд", "/help"),
             ("/myid", "Показать твой Telegram ID", "/myid"),
             ("/status", "Показать статус подключения бота", "/status"),
+            ("/connect", "Инструкция как подключить секретаря", "/connect"),
             ("/list", "Показать автоответы", "/list"),
             ("/del N", "Удалить автоответ по номеру", "/del 2"),
             ("/clear", "Удалить все автоответы", "/clear"),
@@ -211,8 +227,11 @@ def commands_kb(is_owner_user: bool) -> types.InlineKeyboardMarkup:
     for key, g in GROUPS.items():
         if key == "owner" and not is_owner_user:
             continue
-        label = ("🔽 Показать " if key in hidden else "🔼 Скрыть ") + g["title"]
-        rows.append([types.InlineKeyboardButton(text=label, callback_data=f"grp:{key}")])
+        arrow = "▸" if key in hidden else "▾"
+        rows.append([types.InlineKeyboardButton(
+            text=f"{arrow} {g['title']}",
+            callback_data=f"grp:{key}"
+        )])
     return types.InlineKeyboardMarkup(inline_keyboard=rows)
 
 # ---------- КЛАВИАТУРЫ ----------
@@ -256,6 +275,19 @@ def admin_panel_text():
         "/users — обновить список"
     )
 
+def connect_instruction_text() -> str:
+    return (
+        "🔌 <b>Бот не подключён как секретарь</b>\n\n"
+        "Чтобы бот отвечал в твоих личных чатах от твоего имени:\n\n"
+        "1. Открой <b>Telegram → Настройки → Telegram Business</b>\n"
+        "2. Перейди в <b>Чат-боты</b> (или <b>Автоматизация чатов</b>)\n"
+        "3. Нажми <b>Подключить бота</b>\n"
+        "4. Вставь username бота (нажми на текст — скопируется):\n\n"
+        f"<code>@{BOT_USERNAME}</code>\n\n"
+        "5. Подтверди подключение и выбери, какие чаты обслуживать.\n\n"
+        "✅ После подключения бот начнёт видеть входящие сообщения и правки от собеседников."
+    )
+
 # ---------- КОМАНДЫ ----------
 @dp.message(Command("start"))
 async def cmd_start(m: types.Message):
@@ -293,7 +325,23 @@ async def cmd_myid(m: types.Message):
 @dp.message(Command("status"))
 async def cmd_status(m: types.Message):
     state = "✅ ВКЛЮЧЁН" if settings["enabled"] else "🛑 ВЫКЛЮЧЕН"
-    await m.answer(f"📊 Автоответчик: {state}\n📝 Автоответов: {len(settings['replies'])}", parse_mode="HTML")
+    base = f"📊 Автоответчик: {state}\n📝 Автоответов: {len(settings['replies'])}\n"
+    if settings["conns"]:
+        base += f"🔌 Business-секретарь: ✅ подключён ({len(settings['conns'])})"
+        await m.answer(base, parse_mode="HTML")
+    else:
+        await m.answer(base + "\n\n" + connect_instruction_text(), parse_mode="HTML")
+
+@dp.message(Command("connect"))
+async def cmd_connect(m: types.Message):
+    if settings["conns"]:
+        lines = []
+        for cid, c in settings["conns"].items():
+            state = "✅ активен" if c["enabled"] else "🛑 отключён"
+            lines.append(f"• {c['name']} — {state} (с {c['date']})")
+        await m.answer("🔌 <b>Секретарь уже подключён:</b>\n\n" + "\n".join(lines), parse_mode="HTML")
+        return
+    await m.answer(connect_instruction_text(), parse_mode="HTML")
 
 @dp.message(Command("users"))
 async def cmd_users(m: types.Message):
@@ -413,7 +461,7 @@ async def kb_donate(m: types.Message):
         await bot.send_invoice(
             chat_id=m.from_user.id,
             title="Поддержать проект",
-            description="Твои звёзды помогают боту жить на Render 🚀",
+            description="Ваша поддержка помогает нам развиваться",
             payload="donate",
             currency="XTR",
             prices=[LabeledPrice(label="Поддержка", amount=25)],
@@ -485,7 +533,7 @@ async def cb_donate(c: types.CallbackQuery):
         await bot.send_invoice(
             chat_id=c.from_user.id,
             title="Поддержать проект",
-            description="Твои звёзды помогают боту жить на Render 🚀",
+            description="Ваша поддержка помогает нам развиваться",
             payload="donate",
             currency="XTR",
             prices=[LabeledPrice(label="Поддержка", amount=25)],
@@ -518,6 +566,10 @@ async def on_business_connection(conn: types.BusinessConnection):
 
 @dp.business_message()
 async def business_reply(m: types.Message):
+    chat_key = f"biz:{m.chat.id}:{m.message_id}"
+    settings.setdefault("last_messages", {})[chat_key] = m.text or ""
+    save_settings()
+
     if is_owner(m) and m.text and m.text.startswith(".mute"):
         args = m.text.split()
         until = time.time() + 86400
@@ -553,6 +605,55 @@ async def business_reply(m: types.Message):
                                        business_connection_id=m.business_connection_id)
             except Exception:
                 logging.exception("business reply failed")
+
+@dp.edited_business_message()
+async def on_edited_business(m: types.Message):
+    admin_id = find_admin_id()
+    if not admin_id:
+        return
+    if m.from_user.id == admin_id:
+        return
+
+    chat_key = f"biz:{m.chat.id}:{m.message_id}"
+    last = settings.setdefault("last_messages", {})
+    old_text = last.get(chat_key, "—")
+    new_text = m.text or m.caption or ""
+    last[chat_key] = new_text
+    save_settings()
+
+    name = m.from_user.first_name or "Собеседник"
+    uname = f"(@{m.from_user.username})" if m.from_user.username else ""
+
+    text = (
+        f"<b>{name}{uname} изменил(а) сообщение</b>\n\n"
+        f"<b>Старый текст:</b>\n{old_text}\n\n"
+        f"<b>Новый текст:</b>\n{new_text}"
+    )
+    try:
+        await bot.send_message(admin_id, text, parse_mode="HTML")
+    except Exception:
+        logging.exception("Не удалось отправить уведомление об изменении")
+
+@dp.edited_message()
+async def on_edited(m: types.Message):
+    chat_key = f"{m.chat.id}:{m.message_id}"
+    last = settings.setdefault("last_messages", {})
+    old_text = last.get(chat_key, "—")
+    new_text = m.text or m.caption or ""
+    last[chat_key] = new_text
+    save_settings()
+
+    name = m.from_user.first_name or "Пользователь"
+    uname = f"(@{m.from_user.username})" if m.from_user.username else ""
+    text = (
+        f"<b>{name}{uname} изменил(а) сообщение</b>\n\n"
+        f"<b>Старый текст:</b>\n{old_text}\n\n"
+        f"<b>Новый текст:</b>\n{new_text}"
+    )
+    try:
+        await m.answer(text, parse_mode="HTML")
+    except Exception:
+        logging.exception("Не удалось отправить уведомление об изменении")
 
 # ---------- КОМАНДЫ С ТОЧКОЙ ----------
 @dp.message(F.text.startswith(".mute"))
@@ -634,56 +735,46 @@ async def cmd_clone(m: types.Message):
 
 @dp.message(F.text.startswith(".rev "))
 async def cmd_rev(m: types.Message):
-    await try_delete(m)
-    await m.answer(m.text[5:][::-1])
+    await try_edit(m, m.text[5:][::-1])
 
 @dp.message(F.text.startswith(".up "))
 async def cmd_up(m: types.Message):
-    await try_delete(m)
-    await m.answer(m.text[4:].upper())
+    await try_edit(m, m.text[4:].upper())
 
 @dp.message(F.text.startswith(".low "))
 async def cmd_low(m: types.Message):
-    await try_delete(m)
-    await m.answer(m.text[5:].lower())
+    await try_edit(m, m.text[5:].lower())
 
 @dp.message(F.text.startswith(".cap "))
 async def cmd_cap(m: types.Message):
-    await try_delete(m)
-    await m.answer(m.text[5:].title())
+    await try_edit(m, m.text[5:].title())
 
 @dp.message(F.text.startswith(".mock "))
 async def cmd_mock(m: types.Message):
-    await try_delete(m)
     txt = m.text[6:]
-    await m.answer("".join(c.upper() if i % 2 else c.lower() for i, c in enumerate(txt)))
+    await try_edit(m, "".join(c.upper() if i % 2 else c.lower() for i, c in enumerate(txt)))
 
 @dp.message(F.text.startswith(".len "))
 async def cmd_len(m: types.Message):
-    await try_delete(m)
-    txt = m.text[5:]
-    await m.answer(f"📏 Длина: {len(txt)}")
+    await try_edit(m, f"Длина: {len(m.text[5:])}")
 
 @dp.message(F.text.startswith(".hash "))
 async def cmd_hash(m: types.Message):
-    await try_delete(m)
     txt = m.text[6:]
-    await m.answer(f"🔐 md5: <code>{hashlib.md5(txt.encode()).hexdigest()}</code>", parse_mode="HTML")
+    await try_edit(m, f"md5: {hashlib.md5(txt.encode()).hexdigest()}")
 
 @dp.message(F.text.startswith(".base64 "))
 async def cmd_base64(m: types.Message):
-    await try_delete(m)
     txt = m.text[8:]
-    await m.answer(f"📦 <code>{b64.b64encode(txt.encode()).decode()}</code>", parse_mode="HTML")
+    await try_edit(m, b64.b64encode(txt.encode()).decode())
 
 @dp.message(F.text.startswith(".unbase64 "))
 async def cmd_unbase64(m: types.Message):
-    await try_delete(m)
     try:
         txt = b64.b64decode(m.text[10:].strip()).decode()
-        await m.answer(f"📦 {txt}")
+        await try_edit(m, txt)
     except Exception:
-        await m.answer("❌ Не удалось декодировать.")
+        await try_edit(m, "Не удалось декодировать")
 
 @dp.message(F.text.in_({".fb", ".fi", ".fu", ".fst", ".fq", ".fm", ".fsp", ".f"}))
 async def cmd_font(m: types.Message):
@@ -773,21 +864,18 @@ async def cmd_ttt(m: types.Message):
 
 @dp.message(F.text == ".roll")
 async def cmd_roll(m: types.Message):
-    await try_delete(m)
-    await m.answer(f"🎲 {random.randint(1, 6)}")
+    await try_edit(m, str(random.randint(1, 6)))
 
 @dp.message(F.text.startswith(".dice"))
 async def cmd_dice(m: types.Message):
-    await try_delete(m)
     parts = m.text.split()
     n = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 6
     n = max(2, min(n, 1000))
-    await m.answer(f"🎲 {random.randint(1, n)}")
+    await try_edit(m, str(random.randint(1, n)))
 
 @dp.message(F.text == ".coin")
 async def cmd_coin(m: types.Message):
-    await try_delete(m)
-    await m.answer(random.choice(["🪙 Орёл", "🪙 Решка"]))
+    await try_edit(m, random.choice(["Орёл", "Решка"]))
 
 @dp.message(F.text.startswith(".r "))
 async def cmd_r_anim(m: types.Message):
@@ -843,40 +931,36 @@ async def cmd_emoji(m: types.Message):
 
 @dp.message(F.text.startswith(".rd "))
 async def cmd_rd(m: types.Message):
-    await try_delete(m)
     parts = m.text.split()
     if len(parts) >= 3 and parts[1].lstrip('-').isdigit() and parts[2].lstrip('-').isdigit():
         a, b = int(parts[1]), int(parts[2])
-        await m.answer(f"🎲 {random.randint(min(a,b), max(a,b))}")
+        await try_edit(m, str(random.randint(min(a,b), max(a,b))))
     else:
-        await m.answer("Напиши: <code>.rd 1 100</code>", parse_mode="HTML")
+        await try_edit(m, "Напиши: .rd 1 100")
 
 @dp.message(F.text == ".rand")
 async def cmd_rand(m: types.Message):
-    await try_delete(m)
-    await m.answer(f"🎲 {random.randint(1, 100)}")
+    await try_edit(m, str(random.randint(1, 100)))
 
 @dp.message(F.text.startswith(".pick "))
 async def cmd_pick(m: types.Message):
-    await try_delete(m)
     items = m.text[6:].strip().split()
     if len(items) < 2:
-        await m.answer("Напиши: <code>.pick чай кофе</code>", parse_mode="HTML")
+        await try_edit(m, "Напиши: .pick чай кофе")
         return
-    await m.answer(f"👉 {random.choice(items)}")
+    await try_edit(m, random.choice(items))
 
 @dp.message(F.text.startswith(".calc"))
 async def cmd_calc(m: types.Message):
-    await try_delete(m)
     expr = m.text[5:].strip().replace(",", ".").replace("x", "*").replace(":", "/")
     if not re.fullmatch(r"[\d\s\+\-\*\/\.\(\)]+", expr):
-        await m.answer("🧮 Напиши: <code>.calc 2+2</code>", parse_mode="HTML")
+        await try_edit(m, "Напиши: .calc 2+2")
         return
     try:
         res = eval(expr)
-        await m.answer(f"🧮 <b>{expr} = {res}</b>", parse_mode="HTML")
+        await try_edit(m, f"{expr} = {res}")
     except Exception:
-        await m.answer("❌ Ошибка в выражении.")
+        await try_edit(m, "Ошибка в выражении")
 
 @dp.message(F.text == ".crush")
 async def cmd_crush(m: types.Message):
@@ -897,26 +981,22 @@ async def cmd_info(m: types.Message):
 
 @dp.message(F.text == ".id")
 async def cmd_id(m: types.Message):
-    await try_delete(m)
     target = m.reply_to_message.from_user if m.reply_to_message else m.from_user
-    await m.answer(f"🆔 {target.id}")
+    await try_edit(m, f"ID: {target.id}")
 
 @dp.message(F.text == ".ping")
 async def cmd_ping(m: types.Message):
-    await try_delete(m)
-    await m.answer("🏓 Pong!")
+    await try_edit(m, "Pong!")
 
 @dp.message(F.text == ".uptime")
 async def cmd_uptime(m: types.Message):
-    await try_delete(m)
     uptime = int(time.time() - START_TIME)
     h, rem = divmod(uptime, 3600)
     mnt, sec = divmod(rem, 60)
-    await m.answer(f"⏱ Uptime: {h}ч {mnt}м {sec}с")
+    await try_edit(m, f"Uptime: {h}ч {mnt}м {sec}с")
 
 @dp.message(F.text == ".quote")
 async def cmd_quote_rand(m: types.Message):
-    await try_delete(m)
     quotes = [
         "Лучше один раз сделать, чем сто раз подумать.",
         "Не откладывай на завтра то, что можно сделать сегодня.",
@@ -924,22 +1004,20 @@ async def cmd_quote_rand(m: types.Message):
         "Всё гениальное просто.",
         "Семь раз отмерь — один раз отрежь.",
     ]
-    await m.answer(f"💬 {random.choice(quotes)}")
+    await try_edit(m, random.choice(quotes))
 
 @dp.message(F.text == ".joke")
 async def cmd_joke(m: types.Message):
-    await try_delete(m)
     jokes = [
         "— Как дела?\n— Как в сказке: чем дальше, тем страшнее 😂",
         "Программист — это тот, кто решает проблему, о которой вы не знали, способом, который вы не понимаете.",
         "— Ты почему опоздал?\n— Проснулся, а там уже утро.",
         "Купил книгу «Как стать миллионером». Прочитал. Теперь должен 500 рублей.",
     ]
-    await m.answer(f"😂 {random.choice(jokes)}")
+    await try_edit(m, random.choice(jokes))
 
 @dp.message(F.text == ".fact")
 async def cmd_fact(m: types.Message):
-    await try_delete(m)
     facts = [
         "Мёд никогда не портится — даже через тысячи лет.",
         "У осьминога три сердца и голубая кровь.",
@@ -947,7 +1025,7 @@ async def cmd_fact(m: types.Message):
         "Венера вращается в обратную сторону по сравнению с Землёй.",
         "Кофе помогает проснуться не столько из-за кофеина, сколько из-за ожидания.",
     ]
-    await m.answer(f"🧠 {random.choice(facts)}")
+    await try_edit(m, random.choice(facts))
 
 @dp.message(F.text.startswith(".dl "))
 async def cmd_dl(m: types.Message):
@@ -997,6 +1075,10 @@ async def cmd_autochatstop(m: types.Message):
 # ---------- AUTO REPLY ----------
 @dp.message()
 async def auto_reply(m: types.Message):
+    chat_key = f"{m.chat.id}:{m.message_id}"
+    settings.setdefault("last_messages", {})[chat_key] = m.text or ""
+    save_settings()
+
     if is_owner(m):
         if m.text and not m.text.startswith("."):
             settings["replies"].append(m.text)
