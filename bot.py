@@ -4,6 +4,7 @@ from datetime import datetime
 
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command, CommandObject
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.types import LabeledPrice, ReplyKeyboardMarkup, KeyboardButton
 from flask import Flask
 
@@ -15,11 +16,12 @@ SET_FILE = "settings.json"
 logging.basicConfig(level=logging.INFO)
 START_TIME = time.time()
 COOLDOWN_SECONDS = 30
+ANIM_DELAY = 0.25
 
 DEFAULT_SETTINGS = {
     "enabled": True,
-    "replies": [],          # общий список (для владельца, если не используется профиль)
-    "profiles": {},         # uid -> {"enabled": True, "replies": [...]}
+    "replies": [],
+    "profiles": {},
     "users": {},
     "banned": [],
     "conns": {},
@@ -59,12 +61,6 @@ def is_owner(m) -> bool:
 def owner_cb(c: types.CallbackQuery) -> bool:
     return (c.from_user.username or "").lower() == CREATOR_USERNAME.lower()
 
-def find_admin_id():
-    for uid, u in settings["users"].items():
-        if (u.get("username", "") or "").lower() == CREATOR_USERNAME.lower():
-            return int(uid)
-    return None
-
 def secretary_connected() -> bool:
     return bool(settings.get("conns"))
 
@@ -86,6 +82,12 @@ def can_reply(uid) -> bool:
     save_settings()
     return True
 
+async def send_typing(chat_id, conn_id=None):
+    try:
+        await bot.send_chat_action(chat_id=chat_id, action="typing", business_connection_id=conn_id)
+    except Exception:
+        pass
+
 async def try_delete(m: types.Message):
     try:
         await m.delete()
@@ -95,15 +97,44 @@ async def try_delete(m: types.Message):
 async def try_edit(m: types.Message, text: str):
     try:
         await m.edit_text(text)
+    except TelegramRetryAfter as e:
+        await asyncio.sleep(e.retry_after)
+        try:
+            await m.edit_text(text)
+        except Exception:
+            pass
     except Exception:
         await try_delete(m)
         await m.answer(text)
 
-async def send_typing(chat_id, conn_id=None):
+async def biz_edit(m: types.Message, text: str):
     try:
-        await bot.send_chat_action(chat_id=chat_id, action="typing", business_connection_id=conn_id)
+        await bot.edit_message_text(
+            text=text,
+            chat_id=m.chat.id,
+            message_id=m.message_id,
+            business_connection_id=m.business_connection_id,
+        )
+    except TelegramRetryAfter as e:
+        await asyncio.sleep(e.retry_after)
+        try:
+            await bot.edit_message_text(
+                text=text,
+                chat_id=m.chat.id,
+                message_id=m.message_id,
+                business_connection_id=m.business_connection_id,
+            )
+        except Exception:
+            pass
     except Exception:
-        pass
+        logging.exception("biz_edit failed")
+
+async def biz_animate(m: types.Message, frames, delay: float = ANIM_DELAY):
+    for i, frame in enumerate(frames):
+        if i == 0 or i % 3 == 0:
+            await send_typing(m.chat.id, m.business_connection_id)
+        await biz_edit(m, frame)
+        await asyncio.sleep(delay)
 
 def remember_user(m):
     uid = str(m.from_user.id)
@@ -117,7 +148,7 @@ def remember_user(m):
 def is_banned(uid) -> bool:
     return int(uid) in settings["banned"]
 
-# ---------- ГРУППЫ КОМАНД (без админских) ----------
+# ---------- ГРУППЫ КОМАНД ----------
 GROUPS = {
     "base": {
         "title": "👤 Базовые",
@@ -302,12 +333,11 @@ def connect_instruction_text() -> str:
         "⚠️ <b>Ошибка: бот не подключён как секретарь</b>\n\n"
         "Без подключения бот не видит твои личные чаты и не может отвечать от твоего имени.\n\n"
         "<b>Как подключить:</b>\n"
-        "1. Открой <b>Telegram → Настройки → Telegram Business</b>\n"
-        "2. Перейди в <b>Чат-боты</b> (или <b>Автоматизация чатов</b>)\n"
-        "3. Нажми <b>Подключить бота</b>\n"
-        "4. Вставь username бота (нажми на текст — скопируется):\n\n"
+        "1. Открой <b>Telegram → Настройки → Автоматизация чатов</b>\n"
+        "2. Нажми <b>Подключить бота</b>\n"
+        "3. Вставь username бота (нажми на текст — скопируется):\n\n"
         f"<code>@{BOT_USERNAME}</code>\n\n"
-        "5. Подтверди подключение и выбери, какие чаты обслуживать.\n\n"
+        "4. Подтверди подключение и выбери, какие чаты обслуживать.\n\n"
         "✅ После подключения бот начнёт видеть входящие сообщения и правки от собеседников."
     )
 
@@ -315,6 +345,7 @@ def connect_instruction_text() -> str:
 @dp.message(Command("start"))
 async def cmd_start(m: types.Message):
     if is_owner(m):
+        await send_typing(m.chat.id)
         await m.answer(menu_text(), parse_mode="HTML", reply_markup=main_inline())
         await m.answer("Клавиатура включена 👇", reply_markup=bottom_keyboard())
         return
@@ -322,6 +353,7 @@ async def cmd_start(m: types.Message):
     if is_banned(m.from_user.id):
         return
     if not secretary_connected():
+        await send_typing(m.chat.id)
         await m.answer(connect_instruction_text(), parse_mode="HTML")
         return
     p = get_profile(m.from_user.id)
@@ -333,57 +365,69 @@ async def cmd_start(m: types.Message):
 @dp.message(Command("menu"))
 async def cmd_menu(m: types.Message):
     if is_owner(m):
+        await send_typing(m.chat.id)
         await m.answer(menu_text(), parse_mode="HTML", reply_markup=main_inline())
     else:
         if not secretary_connected():
+            await send_typing(m.chat.id)
             await m.answer(connect_instruction_text(), parse_mode="HTML")
             return
+        await send_typing(m.chat.id)
         await m.answer(menu_text(), parse_mode="HTML")
 
 @dp.message(Command("admin"))
 async def cmd_admin(m: types.Message):
     if not is_owner(m):
         return
+    await send_typing(m.chat.id)
     await m.answer(admin_panel_text(), parse_mode="HTML")
 
 @dp.message(Command("admin_help"))
 async def cmd_admin_help(m: types.Message):
     if not is_owner(m):
         return
+    await send_typing(m.chat.id)
     await m.answer(ADMIN_COMMANDS_TEXT, parse_mode="HTML")
 
 @dp.message(Command("help"))
 async def cmd_help(m: types.Message):
     if not secretary_connected() and not is_owner(m):
+        await send_typing(m.chat.id)
         await m.answer(connect_instruction_text(), parse_mode="HTML")
         return
+    await send_typing(m.chat.id)
     await m.answer(commands_text(is_owner(m)), parse_mode="HTML",
                    reply_markup=commands_kb(is_owner(m)))
 
 @dp.message(Command("myid"))
 async def cmd_myid(m: types.Message):
+    await send_typing(m.chat.id)
     await m.answer(f"🪪 Твой ID: <code>{m.from_user.id}</code>", parse_mode="HTML")
 
 @dp.message(Command("status"))
 async def cmd_status(m: types.Message):
     if not secretary_connected() and not is_owner(m):
+        await send_typing(m.chat.id)
         await m.answer(connect_instruction_text(), parse_mode="HTML")
         return
-    p = get_profile(m.from_user.id) if not is_owner(m) else None
     if is_owner(m):
         state = "✅ ВКЛЮЧЁН" if settings["enabled"] else "🛑 ВЫКЛЮЧЕН"
         base = f"📊 Автоответчик: {state}\n📝 Автоответов: {len(settings['replies'])}\n"
     else:
+        p = get_profile(m.from_user.id)
         state = "✅ ВКЛЮЧЁН" if p["enabled"] else "🛑 ВЫКЛЮЧЕН"
         base = f"📊 Твой автоответчик: {state}\n📝 Твоих автоответов: {len(p['replies'])}\n"
     if secretary_connected():
-        base += f"🔌 Business-секретарь: ✅ подключён ({len(settings['conns'])})"
+        base += f"🔌 Секретарь: ✅ подключён ({len(settings['conns'])})"
+        await send_typing(m.chat.id)
         await m.answer(base, parse_mode="HTML")
     else:
+        await send_typing(m.chat.id)
         await m.answer(base + "\n\n" + connect_instruction_text(), parse_mode="HTML")
 
 @dp.message(Command("connect"))
 async def cmd_connect(m: types.Message):
+    await send_typing(m.chat.id)
     if secretary_connected():
         lines = []
         for cid, c in settings["conns"].items():
@@ -397,6 +441,7 @@ async def cmd_connect(m: types.Message):
 async def cmd_users(m: types.Message):
     if not is_owner(m):
         return
+    await send_typing(m.chat.id)
     await m.answer(admin_panel_text(), parse_mode="HTML")
 
 @dp.message(Command("ban"))
@@ -447,8 +492,10 @@ async def cmd_conns(m: types.Message):
 
 @dp.message(Command("list"))
 async def cmd_list(m: types.Message):
-    p = get_profile(m.from_user.id) if not is_owner(m) else None
-    replies = settings["replies"] if is_owner(m) else p["replies"]
+    if is_owner(m):
+        replies = settings["replies"]
+    else:
+        replies = get_profile(m.from_user.id)["replies"]
     if not replies:
         await m.answer("📝 Автоответов пока нет. Напиши фразу — она добавится.")
         return
@@ -467,42 +514,33 @@ async def cmd_del(m: types.Message, command: CommandObject):
     idx = int(command.args.strip()) - 1
     if is_owner(m):
         replies = settings["replies"]
-        if 0 <= idx < len(replies):
-            removed = replies.pop(idx)
-            save_settings()
-            await m.answer(f"🗑 Удалил автоответ №{idx+1}:\n«{removed}»\n\nОсталось: {len(replies)}")
-            return
     else:
-        p = get_profile(m.from_user.id)
-        replies = p["replies"]
-        if 0 <= idx < len(replies):
-            removed = replies.pop(idx)
-            save_settings()
-            await m.answer(f"🗑 Удалил автоответ №{idx+1}:\n«{removed}»\n\nОсталось: {len(replies)}")
-            return
-    await m.answer(f"❌ Нет автоответа с номером {idx + 1}.")
+        replies = get_profile(m.from_user.id)["replies"]
+    if 0 <= idx < len(replies):
+        removed = replies.pop(idx)
+        save_settings()
+        await m.answer(f"🗑 Удалил автоответ №{idx+1}:\n«{removed}»\n\nОсталось: {len(replies)}")
+    else:
+        await m.answer(f"❌ Нет автоответа с номером {idx + 1}.")
 
 @dp.message(Command("clear"))
 async def cmd_clear(m: types.Message):
     if is_owner(m):
         count = len(settings["replies"])
         settings["replies"] = []
-        save_settings()
-        await m.answer(f"🧹 Удалил все автоответы ({count} шт.).")
     else:
         p = get_profile(m.from_user.id)
         count = len(p["replies"])
         p["replies"] = []
-        save_settings()
-        await m.answer(f"🧹 Удалил все твои автоответы ({count} шт.).")
+    save_settings()
+    await m.answer(f"🧹 Удалил все автоответы ({count} шт.).")
 
 @dp.message(Command("on"))
 async def cmd_on(m: types.Message):
     if is_owner(m):
         settings["enabled"] = True
     else:
-        p = get_profile(m.from_user.id)
-        p["enabled"] = True
+        get_profile(m.from_user.id)["enabled"] = True
     save_settings()
     await m.answer("✅ Автоответчик включён!")
 
@@ -511,14 +549,14 @@ async def cmd_off(m: types.Message):
     if is_owner(m):
         settings["enabled"] = False
     else:
-        p = get_profile(m.from_user.id)
-        p["enabled"] = False
+        get_profile(m.from_user.id)["enabled"] = False
     save_settings()
     await m.answer("🛑 Автоответчик выключен.")
 
 # ---------- КНОПКИ НИЖНЕЙ КЛАВИАТУРЫ ----------
 @dp.message(F.text == "🏠 Домой")
 async def kb_home(m: types.Message):
+    await send_typing(m.chat.id)
     if is_owner(m):
         await m.answer(menu_text(), parse_mode="HTML", reply_markup=main_inline())
     else:
@@ -526,6 +564,7 @@ async def kb_home(m: types.Message):
 
 @dp.message(F.text == "⬅️ Назад")
 async def kb_back(m: types.Message):
+    await send_typing(m.chat.id)
     if is_owner(m):
         await m.answer(menu_text(), parse_mode="HTML", reply_markup=main_inline())
     else:
@@ -534,8 +573,10 @@ async def kb_back(m: types.Message):
 @dp.message(F.text == "📋 Команды")
 async def kb_commands(m: types.Message):
     if not secretary_connected() and not is_owner(m):
+        await send_typing(m.chat.id)
         await m.answer(connect_instruction_text(), parse_mode="HTML")
         return
+    await send_typing(m.chat.id)
     await m.answer(commands_text(is_owner(m)), parse_mode="HTML",
                    reply_markup=commands_kb(is_owner(m)))
 
@@ -654,21 +695,222 @@ async def business_reply(m: types.Message):
     settings.setdefault("last_messages", {})[chat_key] = m.text or ""
     save_settings()
 
-    if is_owner(m) and m.text and m.text.startswith(".mute"):
-        args = m.text.split()
-        until = time.time() + 86400
-        if len(args) > 1:
-            mt = re.fullmatch(r"(\d+)([mhd])", args[1].lower())
-            if mt:
-                mult = {'m': 60, 'h': 3600, 'd': 86400}[mt.group(2)]
-                until = time.time() + int(mt.group(1)) * mult
-        settings["mutes"][f"{m.chat.id}:all"] = until
-        save_settings()
-        try:
-            await bot.send_message(chat_id=m.chat.id, text="🔇 Мут включён.",
-                                   business_connection_id=m.business_connection_id)
-        except Exception:
-            logging.exception("mute notify failed")
+    if is_owner(m) and m.text and m.text.startswith("."):
+        text = m.text.strip()
+
+        if text.startswith(".mute"):
+            args = text.split()
+            until = time.time() + 86400
+            if len(args) > 1:
+                mt = re.fullmatch(r"(\d+)([mhd])", args[1].lower())
+                if mt:
+                    mult = {'m': 60, 'h': 3600, 'd': 86400}[mt.group(2)]
+                    until = time.time() + int(mt.group(1)) * mult
+            settings["mutes"][f"{m.chat.id}:all"] = until
+            save_settings()
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, "🔇 Мут включён.")
+            return
+
+        if text == ".unmute":
+            settings["mutes"].pop(f"{m.chat.id}:all", None)
+            save_settings()
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, "🔊 Мут снят.")
+            return
+
+        if text == ".emoji":
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, random.choice(["😀", "😎", "🤖", "🔥", "⭐", "🎉"]))
+            return
+
+        if text.startswith(".rev "):
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, text[5:][::-1])
+            return
+
+        if text.startswith(".up "):
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, text[4:].upper())
+            return
+
+        if text.startswith(".low "):
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, text[5:].lower())
+            return
+
+        if text.startswith(".cap "):
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, text[5:].title())
+            return
+
+        if text.startswith(".mock "):
+            t = text[6:]
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, "".join(c.upper() if i % 2 else c.lower() for i, c in enumerate(t)))
+            return
+
+        if text.startswith(".len "):
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, f"Длина: {len(text[5:])}")
+            return
+
+        if text.startswith(".hash "):
+            t = text[6:]
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, f"md5: {hashlib.md5(t.encode()).hexdigest()}")
+            return
+
+        if text.startswith(".base64 "):
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, b64.b64encode(text[8:].encode()).decode())
+            return
+
+        if text.startswith(".unbase64 "):
+            await send_typing(m.chat.id, m.business_connection_id)
+            try:
+                await biz_edit(m, b64.b64decode(text[10:].strip()).decode())
+            except Exception:
+                await biz_edit(m, "Не удалось декодировать")
+            return
+
+        if text.startswith(".rd "):
+            parts = text.split()
+            await send_typing(m.chat.id, m.business_connection_id)
+            if len(parts) >= 3 and parts[1].lstrip('-').isdigit() and parts[2].lstrip('-').isdigit():
+                a, b = int(parts[1]), int(parts[2])
+                await biz_edit(m, str(random.randint(min(a, b), max(a, b))))
+            else:
+                await biz_edit(m, "Напиши: .rd 1 100")
+            return
+
+        if text == ".rand":
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, str(random.randint(1, 100)))
+            return
+
+        if text.startswith(".pick "):
+            items = text[6:].strip().split()
+            await send_typing(m.chat.id, m.business_connection_id)
+            if len(items) < 2:
+                await biz_edit(m, "Напиши: .pick чай кофе")
+                return
+            await biz_edit(m, random.choice(items))
+            return
+
+        if text.startswith(".calc"):
+            expr = text[5:].strip().replace(",", ".").replace("x", "*").replace(":", "/")
+            await send_typing(m.chat.id, m.business_connection_id)
+            if not re.fullmatch(r"[\d\s\+\-\*\/\.\(\)]+", expr):
+                await biz_edit(m, "Напиши: .calc 2+2")
+                return
+            try:
+                res = eval(expr)
+                await biz_edit(m, f"{expr} = {res}")
+            except Exception:
+                await biz_edit(m, "Ошибка в выражении")
+            return
+
+        if text == ".roll":
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, str(random.randint(1, 6)))
+            return
+
+        if text.startswith(".dice"):
+            parts = text.split()
+            n = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 6
+            n = max(2, min(n, 1000))
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, str(random.randint(1, n)))
+            return
+
+        if text == ".coin":
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, random.choice(["Орёл", "Решка"]))
+            return
+
+        if text == ".ping":
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, "Pong!")
+            return
+
+        if text == ".uptime":
+            uptime = int(time.time() - START_TIME)
+            h, rem = divmod(uptime, 3600)
+            mnt, sec = divmod(rem, 60)
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, f"Uptime: {h}ч {mnt}м {sec}с")
+            return
+
+        if text == ".id":
+            target = m.reply_to_message.from_user if m.reply_to_message else m.from_user
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, f"ID: {target.id}")
+            return
+
+        if text == ".quote":
+            quotes = [
+                "Лучше один раз сделать, чем сто раз подумать.",
+                "Не откладывай на завтра то, что можно сделать сегодня.",
+                "Кто ищет — тот всегда найдёт.",
+                "Всё гениальное просто.",
+                "Семь раз отмерь — один раз отрежь.",
+            ]
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, random.choice(quotes))
+            return
+
+        if text == ".joke":
+            jokes = [
+                "— Как дела?\n— Как в сказке: чем дальше, тем страшнее 😂",
+                "Программист — это тот, кто решает проблему, о которой вы не знали, способом, который вы не понимаете.",
+                "— Ты почему опоздал?\n— Проснулся, а там уже утро.",
+                "Купил книгу «Как стать миллионером». Прочитал. Теперь должен 500 рублей.",
+            ]
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, random.choice(jokes))
+            return
+
+        if text == ".fact":
+            facts = [
+                "Мёд никогда не портится — даже через тысячи лет.",
+                "У осьминога три сердца и голубая кровь.",
+                "Бананы радиоактивны (совсем чуть-чуть).",
+                "Венера вращается в обратную сторону по сравнению с Землёй.",
+                "Кофе помогает проснуться не столько из-за кофеина, сколько из-за ожидания.",
+            ]
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, random.choice(facts))
+            return
+
+        if text == ".time":
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, datetime.now().strftime("%H:%M:%S"))
+            return
+
+        if text.startswith(".r "):
+            t = text[3:].strip()
+            frames = [t[:i] for i in range(1, len(t) + 1)]
+            await biz_animate(m, frames)
+            return
+
+        if text.startswith(".a "):
+            t = text[3:].strip()
+            frames = [t[:i].center(len(t)) for i in range(1, len(t) + 1)]
+            await biz_animate(m, frames)
+            return
+
+        if text.startswith(".g "):
+            t = text[3:].strip()
+            frames = ["🌊 " + t[:i] for i in range(1, len(t) + 1)]
+            await biz_animate(m, frames)
+            return
+
+        if text == ".love":
+            frames = ["❤️", "🧡", "💛", "💚", "💙", "💜", "❤️"]
+            await biz_animate(m, frames, delay=0.3)
+            return
+
         return
 
     if not is_owner(m):
@@ -687,61 +929,15 @@ async def business_reply(m: types.Message):
                 return
             await send_typing(m.chat.id, m.business_connection_id)
             try:
-                await bot.send_message(chat_id=m.chat.id, text=random.choice(settings["replies"]),
-                                       business_connection_id=m.business_connection_id)
+                await bot.send_message(
+                    chat_id=m.chat.id,
+                    text=random.choice(settings["replies"]),
+                    business_connection_id=m.business_connection_id,
+                )
             except Exception:
                 logging.exception("business reply failed")
 
-@dp.edited_business_message()
-async def on_edited_business(m: types.Message):
-    admin_id = find_admin_id()
-    if not admin_id:
-        return
-    if m.from_user.id == admin_id:
-        return
-
-    chat_key = f"biz:{m.chat.id}:{m.message_id}"
-    last = settings.setdefault("last_messages", {})
-    old_text = last.get(chat_key, "—")
-    new_text = m.text or m.caption or ""
-    last[chat_key] = new_text
-    save_settings()
-
-    name = m.from_user.first_name or "Собеседник"
-    uname = f"(@{m.from_user.username})" if m.from_user.username else ""
-
-    text = (
-        f"<b>{name}{uname} изменил(а) сообщение</b>\n\n"
-        f"<b>Старый текст:</b>\n{old_text}\n\n"
-        f"<b>Новый текст:</b>\n{new_text}"
-    )
-    try:
-        await bot.send_message(admin_id, text, parse_mode="HTML")
-    except Exception:
-        logging.exception("Не удалось отправить уведомление об изменении")
-
-@dp.edited_message()
-async def on_edited(m: types.Message):
-    chat_key = f"{m.chat.id}:{m.message_id}"
-    last = settings.setdefault("last_messages", {})
-    old_text = last.get(chat_key, "—")
-    new_text = m.text or m.caption or ""
-    last[chat_key] = new_text
-    save_settings()
-
-    name = m.from_user.first_name or "Пользователь"
-    uname = f"(@{m.from_user.username})" if m.from_user.username else ""
-    text = (
-        f"<b>{name}{uname} изменил(а) сообщение</b>\n\n"
-        f"<b>Старый текст:</b>\n{old_text}\n\n"
-        f"<b>Новый текст:</b>\n{new_text}"
-    )
-    try:
-        await m.answer(text, parse_mode="HTML")
-    except Exception:
-        logging.exception("Не удалось отправить уведомление об изменении")
-
-# ---------- КОМАНДЫ С ТОЧКОЙ ----------
+# ---------- КОМАНДЫ С ТОЧКОЙ В ЛС С БОТОМ ----------
 @dp.message(F.text.startswith(".mute"))
 async def cmd_mute(m: types.Message):
     await try_delete(m)
@@ -798,6 +994,7 @@ async def cmd_spam(m: types.Message):
         n = min(int(parts[1]), 10)
     except:
         n = 3
+    await send_typing(m.chat.id)
     for _ in range(n):
         await m.answer(parts[2])
         await asyncio.sleep(0.5)
@@ -806,6 +1003,7 @@ async def cmd_spam(m: types.Message):
 async def cmd_ls(m: types.Message):
     await try_delete(m)
     txt = m.text[3:].strip()
+    await send_typing(m.chat.id)
     for word in txt.split():
         await m.answer(word)
         await asyncio.sleep(0.3)
@@ -821,41 +1019,50 @@ async def cmd_clone(m: types.Message):
 
 @dp.message(F.text.startswith(".rev "))
 async def cmd_rev(m: types.Message):
+    await send_typing(m.chat.id)
     await try_edit(m, m.text[5:][::-1])
 
 @dp.message(F.text.startswith(".up "))
 async def cmd_up(m: types.Message):
+    await send_typing(m.chat.id)
     await try_edit(m, m.text[4:].upper())
 
 @dp.message(F.text.startswith(".low "))
 async def cmd_low(m: types.Message):
+    await send_typing(m.chat.id)
     await try_edit(m, m.text[5:].lower())
 
 @dp.message(F.text.startswith(".cap "))
 async def cmd_cap(m: types.Message):
+    await send_typing(m.chat.id)
     await try_edit(m, m.text[5:].title())
 
 @dp.message(F.text.startswith(".mock "))
 async def cmd_mock(m: types.Message):
     txt = m.text[6:]
+    await send_typing(m.chat.id)
     await try_edit(m, "".join(c.upper() if i % 2 else c.lower() for i, c in enumerate(txt)))
 
 @dp.message(F.text.startswith(".len "))
 async def cmd_len(m: types.Message):
+    await send_typing(m.chat.id)
     await try_edit(m, f"Длина: {len(m.text[5:])}")
 
 @dp.message(F.text.startswith(".hash "))
 async def cmd_hash(m: types.Message):
     txt = m.text[6:]
+    await send_typing(m.chat.id)
     await try_edit(m, f"md5: {hashlib.md5(txt.encode()).hexdigest()}")
 
 @dp.message(F.text.startswith(".base64 "))
 async def cmd_base64(m: types.Message):
     txt = m.text[8:]
+    await send_typing(m.chat.id)
     await try_edit(m, b64.b64encode(txt.encode()).decode())
 
 @dp.message(F.text.startswith(".unbase64 "))
 async def cmd_unbase64(m: types.Message):
+    await send_typing(m.chat.id)
     try:
         txt = b64.b64decode(m.text[10:].strip()).decode()
         await try_edit(m, txt)
@@ -871,6 +1078,7 @@ async def cmd_font(m: types.Message):
         return
     if m.reply_to_message and m.reply_to_message.text:
         txt = m.reply_to_message.text
+        await send_typing(m.chat.id)
         if key == 'fb':
             await m.answer(f"<b>{txt}</b>", parse_mode="HTML")
         elif key == 'fi':
@@ -891,36 +1099,43 @@ async def cmd_font(m: types.Message):
 @dp.message(F.text.startswith(".bold "))
 async def cmd_bold(m: types.Message):
     await try_delete(m)
+    await send_typing(m.chat.id)
     await m.answer(f"<b>{m.text[6:]}</b>", parse_mode="HTML")
 
 @dp.message(F.text.startswith(".italic "))
 async def cmd_italic(m: types.Message):
     await try_delete(m)
+    await send_typing(m.chat.id)
     await m.answer(f"<i>{m.text[8:]}</i>", parse_mode="HTML")
 
 @dp.message(F.text.startswith(".mono "))
 async def cmd_mono(m: types.Message):
     await try_delete(m)
+    await send_typing(m.chat.id)
     await m.answer(f"<code>{m.text[6:]}</code>", parse_mode="HTML")
 
 @dp.message(F.text.startswith(".underline "))
 async def cmd_underline(m: types.Message):
     await try_delete(m)
+    await send_typing(m.chat.id)
     await m.answer(f"<u>{m.text[11:]}</u>", parse_mode="HTML")
 
 @dp.message(F.text.startswith(".strike "))
 async def cmd_strike(m: types.Message):
     await try_delete(m)
+    await send_typing(m.chat.id)
     await m.answer(f"<s>{m.text[8:]}</s>", parse_mode="HTML")
 
 @dp.message(F.text.startswith(".quote "))
 async def cmd_quote(m: types.Message):
     await try_delete(m)
+    await send_typing(m.chat.id)
     await m.answer(f"<blockquote>{m.text[7:]}</blockquote>", parse_mode="HTML")
 
 @dp.message(F.text.startswith(".spoiler "))
 async def cmd_spoiler(m: types.Message):
     await try_delete(m)
+    await send_typing(m.chat.id)
     await m.answer(f"<tg-spoiler>{m.text[9:]}</tg-spoiler>", parse_mode="HTML")
 
 @dp.message(F.text.startswith(".word "))
@@ -950,6 +1165,7 @@ async def cmd_ttt(m: types.Message):
 
 @dp.message(F.text == ".roll")
 async def cmd_roll(m: types.Message):
+    await send_typing(m.chat.id)
     await try_edit(m, str(random.randint(1, 6)))
 
 @dp.message(F.text.startswith(".dice"))
@@ -957,10 +1173,12 @@ async def cmd_dice(m: types.Message):
     parts = m.text.split()
     n = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 6
     n = max(2, min(n, 1000))
+    await send_typing(m.chat.id)
     await try_edit(m, str(random.randint(1, n)))
 
 @dp.message(F.text == ".coin")
 async def cmd_coin(m: types.Message):
+    await send_typing(m.chat.id)
     await try_edit(m, random.choice(["Орёл", "Решка"]))
 
 @dp.message(F.text.startswith(".r "))
@@ -969,8 +1187,10 @@ async def cmd_r_anim(m: types.Message):
     text = m.text[3:].strip()
     msg = await m.answer("▫️")
     for i in range(len(text) + 1):
+        if i % 3 == 0:
+            await send_typing(m.chat.id)
         await msg.edit_text(text[:i] or "▫️")
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(ANIM_DELAY)
 
 @dp.message(F.text.startswith(".a "))
 async def cmd_a_anim(m: types.Message):
@@ -978,9 +1198,11 @@ async def cmd_a_anim(m: types.Message):
     text = m.text[3:].strip()
     msg = await m.answer("▫️")
     for i in range(len(text) + 1):
+        if i % 3 == 0:
+            await send_typing(m.chat.id)
         s = text[:i]
         await msg.edit_text(s.center(len(text)) if s else "▫️")
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(ANIM_DELAY)
 
 @dp.message(F.text.startswith(".g "))
 async def cmd_g_anim(m: types.Message):
@@ -988,8 +1210,10 @@ async def cmd_g_anim(m: types.Message):
     text = m.text[3:].strip()
     msg = await m.answer("▫️")
     for i in range(len(text) + 1):
+        if i % 3 == 0:
+            await send_typing(m.chat.id)
         await msg.edit_text(("🌊 " + text[:i]) if i else "▫️")
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(ANIM_DELAY)
 
 @dp.message(F.text == ".love")
 async def cmd_love(m: types.Message):
@@ -1012,12 +1236,13 @@ async def cmd_time(m: types.Message):
 
 @dp.message(F.text == ".emoji")
 async def cmd_emoji(m: types.Message):
-    await try_delete(m)
-    await m.answer(random.choice(["😀", "😎", "🤖", "🔥", "⭐", "🎉"]))
+    await send_typing(m.chat.id)
+    await try_edit(m, random.choice(["😀", "😎", "🤖", "🔥", "⭐", "🎉"]))
 
 @dp.message(F.text.startswith(".rd "))
 async def cmd_rd(m: types.Message):
     parts = m.text.split()
+    await send_typing(m.chat.id)
     if len(parts) >= 3 and parts[1].lstrip('-').isdigit() and parts[2].lstrip('-').isdigit():
         a, b = int(parts[1]), int(parts[2])
         await try_edit(m, str(random.randint(min(a,b), max(a,b))))
@@ -1026,11 +1251,13 @@ async def cmd_rd(m: types.Message):
 
 @dp.message(F.text == ".rand")
 async def cmd_rand(m: types.Message):
+    await send_typing(m.chat.id)
     await try_edit(m, str(random.randint(1, 100)))
 
 @dp.message(F.text.startswith(".pick "))
 async def cmd_pick(m: types.Message):
     items = m.text[6:].strip().split()
+    await send_typing(m.chat.id)
     if len(items) < 2:
         await try_edit(m, "Напиши: .pick чай кофе")
         return
@@ -1039,6 +1266,7 @@ async def cmd_pick(m: types.Message):
 @dp.message(F.text.startswith(".calc"))
 async def cmd_calc(m: types.Message):
     expr = m.text[5:].strip().replace(",", ".").replace("x", "*").replace(":", "/")
+    await send_typing(m.chat.id)
     if not re.fullmatch(r"[\d\s\+\-\*\/\.\(\)]+", expr):
         await try_edit(m, "Напиши: .calc 2+2")
         return
@@ -1068,10 +1296,12 @@ async def cmd_info(m: types.Message):
 @dp.message(F.text == ".id")
 async def cmd_id(m: types.Message):
     target = m.reply_to_message.from_user if m.reply_to_message else m.from_user
+    await send_typing(m.chat.id)
     await try_edit(m, f"ID: {target.id}")
 
 @dp.message(F.text == ".ping")
 async def cmd_ping(m: types.Message):
+    await send_typing(m.chat.id)
     await try_edit(m, "Pong!")
 
 @dp.message(F.text == ".uptime")
@@ -1079,6 +1309,7 @@ async def cmd_uptime(m: types.Message):
     uptime = int(time.time() - START_TIME)
     h, rem = divmod(uptime, 3600)
     mnt, sec = divmod(rem, 60)
+    await send_typing(m.chat.id)
     await try_edit(m, f"Uptime: {h}ч {mnt}м {sec}с")
 
 @dp.message(F.text == ".quote")
@@ -1090,6 +1321,7 @@ async def cmd_quote_rand(m: types.Message):
         "Всё гениальное просто.",
         "Семь раз отмерь — один раз отрежь.",
     ]
+    await send_typing(m.chat.id)
     await try_edit(m, random.choice(quotes))
 
 @dp.message(F.text == ".joke")
@@ -1100,6 +1332,7 @@ async def cmd_joke(m: types.Message):
         "— Ты почему опоздал?\n— Проснулся, а там уже утро.",
         "Купил книгу «Как стать миллионером». Прочитал. Теперь должен 500 рублей.",
     ]
+    await send_typing(m.chat.id)
     await try_edit(m, random.choice(jokes))
 
 @dp.message(F.text == ".fact")
@@ -1111,6 +1344,7 @@ async def cmd_fact(m: types.Message):
         "Венера вращается в обратную сторону по сравнению с Землёй.",
         "Кофе помогает проснуться не столько из-за кофеина, сколько из-за ожидания.",
     ]
+    await send_typing(m.chat.id)
     await try_edit(m, random.choice(facts))
 
 @dp.message(F.text.startswith(".dl "))
@@ -1158,7 +1392,7 @@ async def cmd_autochatstop(m: types.Message):
     save_settings()
     await m.answer("❌ Автоответчик чата выключен.")
 
-# ---------- AUTO REPLY ----------
+# ---------- AUTO REPLY В ЛС С БОТОМ ----------
 @dp.message()
 async def auto_reply(m: types.Message):
     chat_key = f"{m.chat.id}:{m.message_id}"
@@ -1171,6 +1405,7 @@ async def auto_reply(m: types.Message):
             if not settings["enabled"]:
                 settings["enabled"] = True
             save_settings()
+            await send_typing(m.chat.id)
             await m.answer(
                 f"✅ <b>Автоответ №{len(settings['replies'])} добавлен:</b>\n«{m.text}»\n\n"
                 f"Всего автоответов: {len(settings['replies'])}\n"
@@ -1182,6 +1417,7 @@ async def auto_reply(m: types.Message):
     if is_banned(m.from_user.id):
         return
     if not secretary_connected():
+        await send_typing(m.chat.id)
         await m.answer(connect_instruction_text(), parse_mode="HTML")
         return
     p = get_profile(m.from_user.id)
