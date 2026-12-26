@@ -14,10 +14,12 @@ BOT_USERNAME = "Avtootvetchik_free_bot"
 SET_FILE = "settings.json"
 logging.basicConfig(level=logging.INFO)
 START_TIME = time.time()
+COOLDOWN_SECONDS = 30
 
 DEFAULT_SETTINGS = {
     "enabled": True,
-    "replies": [],
+    "replies": [],          # общий список (для владельца, если не используется профиль)
+    "profiles": {},         # uid -> {"enabled": True, "replies": [...]}
     "users": {},
     "banned": [],
     "conns": {},
@@ -27,6 +29,7 @@ DEFAULT_SETTINGS = {
     "autochat": {},
     "hidden_groups": [],
     "last_messages": {},
+    "cooldowns": {},
 }
 
 def load_settings():
@@ -62,6 +65,27 @@ def find_admin_id():
             return int(uid)
     return None
 
+def secretary_connected() -> bool:
+    return bool(settings.get("conns"))
+
+def get_profile(uid) -> dict:
+    key = str(uid)
+    p = settings["profiles"].get(key)
+    if not p:
+        p = {"enabled": True, "replies": []}
+        settings["profiles"][key] = p
+    return p
+
+def can_reply(uid) -> bool:
+    now = time.time()
+    key = str(uid)
+    last = settings["cooldowns"].get(key, 0)
+    if now - last < COOLDOWN_SECONDS:
+        return False
+    settings["cooldowns"][key] = now
+    save_settings()
+    return True
+
 async def try_delete(m: types.Message):
     try:
         await m.delete()
@@ -93,7 +117,7 @@ def remember_user(m):
 def is_banned(uid) -> bool:
     return int(uid) in settings["banned"]
 
-# ---------- ГРУППЫ КОМАНД ----------
+# ---------- ГРУППЫ КОМАНД (без админских) ----------
 GROUPS = {
     "base": {
         "title": "👤 Базовые",
@@ -188,30 +212,27 @@ GROUPS = {
             (".dl ссылка", "Скачать видео по ссылке", ".dl https://youtu.be/..."),
         ],
     },
-    "owner": {
-        "title": "🛡 Только создатель (@Ghrfh4)",
-        "items": [
-            ("/admin", "Открыть админ-панель", "/admin"),
-            ("/users", "Показать всех пользователей бота", "/users"),
-            ("/ban ID", "Забанить пользователя по ID", "/ban 123456789"),
-            ("/unban ID", "Разбанить пользователя по ID", "/unban 123456789"),
-            ("/conns", "Показать подключения Business", "/conns"),
-            (".mute", "Замутить собеседника", ".mute 1d"),
-            (".unmute", "Размутить собеседника", ".unmute"),
-            (".auto текст", "Включить глобальный автоответ", ".auto Я занят"),
-            (".autochat текст", "Автоответ для этого чата", ".autochat Скоро буду"),
-            (".autostop", "Выключить глобальный автоответ", ".autostop"),
-            (".autochatstop", "Выключить автоответ чата", ".autochatstop"),
-        ],
-    },
 }
+
+ADMIN_COMMANDS_TEXT = (
+    "🛡 <b>Админ-команды</b>\n\n"
+    "/admin — админ-панель\n"
+    "/users — список пользователей\n"
+    "/ban ID — забанить\n"
+    "/unban ID — разбанить\n"
+    "/conns — подключения Business\n"
+    ".mute — замутить собеседника\n"
+    ".unmute — размутить\n"
+    ".auto текст — глобальный автоответ\n"
+    ".autochat текст — автоответ чата\n"
+    ".autostop — выкл автоответ\n"
+    ".autochatstop — выкл автоответ чата"
+)
 
 def commands_text(is_owner_user: bool) -> str:
     hidden = settings.get("hidden_groups", [])
     parts = ["📋 <b>Все команды</b>\n"]
     for key, g in GROUPS.items():
-        if key == "owner" and not is_owner_user:
-            continue
         if key in hidden:
             parts.append(f"\n<b>{g['title']}</b> — <i>скрыто</i>")
             continue
@@ -225,8 +246,6 @@ def commands_kb(is_owner_user: bool) -> types.InlineKeyboardMarkup:
     hidden = settings.get("hidden_groups", [])
     rows = []
     for key, g in GROUPS.items():
-        if key == "owner" and not is_owner_user:
-            continue
         arrow = "▸" if key in hidden else "▾"
         rows.append([types.InlineKeyboardButton(
             text=f"{arrow} {g['title']}",
@@ -244,18 +263,21 @@ def bottom_keyboard():
         resize_keyboard=True
     )
 
+def menu_text() -> str:
+    state = "✅ Автоответчик включён" if settings["enabled"] else "🛑 Автоответчик выключен"
+    conn = "✅ Секретарь подключён" if secretary_connected() else "⚠️ Секретарь не подключён"
+    return f"⚙️ <b>Меню</b>\n\n{state}\n{conn}\n\nНастройки — в кнопках ниже 👇"
+
 def main_inline():
     return types.InlineKeyboardMarkup(inline_keyboard=[
         [types.InlineKeyboardButton(text="✍️ Добавить автоответ", callback_data="add_hint")],
         [types.InlineKeyboardButton(
-            text="🛑 Выключить" if settings["enabled"] else "✅ Включить",
+            text="🟢 ON" if settings["enabled"] else "🔴 OFF",
             callback_data="toggle")],
         [types.InlineKeyboardButton(text="📝 Список автоответов", callback_data="list_phrases")],
         [types.InlineKeyboardButton(text="📋 Все команды", callback_data="commands")],
         [types.InlineKeyboardButton(text="⭐ Поддержать проект", callback_data="donate")],
     ])
-
-MENU_TEXT = "⚙️ <b>Меню</b>\n\nНастройки — в кнопках ниже 👇"
 
 def admin_panel_text():
     if not settings["users"]:
@@ -277,8 +299,9 @@ def admin_panel_text():
 
 def connect_instruction_text() -> str:
     return (
-        "🔌 <b>Бот не подключён как секретарь</b>\n\n"
-        "Чтобы бот отвечал в твоих личных чатах от твоего имени:\n\n"
+        "⚠️ <b>Ошибка: бот не подключён как секретарь</b>\n\n"
+        "Без подключения бот не видит твои личные чаты и не может отвечать от твоего имени.\n\n"
+        "<b>Как подключить:</b>\n"
         "1. Открой <b>Telegram → Настройки → Telegram Business</b>\n"
         "2. Перейди в <b>Чат-боты</b> (или <b>Автоматизация чатов</b>)\n"
         "3. Нажми <b>Подключить бота</b>\n"
@@ -292,20 +315,30 @@ def connect_instruction_text() -> str:
 @dp.message(Command("start"))
 async def cmd_start(m: types.Message):
     if is_owner(m):
-        await m.answer(MENU_TEXT, parse_mode="HTML", reply_markup=main_inline())
+        await m.answer(menu_text(), parse_mode="HTML", reply_markup=main_inline())
         await m.answer("Клавиатура включена 👇", reply_markup=bottom_keyboard())
-    else:
-        remember_user(m)
-        if is_banned(m.from_user.id):
-            return
-        if settings["enabled"] and settings["replies"]:
+        return
+    remember_user(m)
+    if is_banned(m.from_user.id):
+        return
+    if not secretary_connected():
+        await m.answer(connect_instruction_text(), parse_mode="HTML")
+        return
+    p = get_profile(m.from_user.id)
+    if p["enabled"] and p["replies"]:
+        if can_reply(m.from_user.id):
             await send_typing(m.chat.id)
-            await m.answer(random.choice(settings["replies"]))
+            await m.answer(random.choice(p["replies"]))
 
 @dp.message(Command("menu"))
 async def cmd_menu(m: types.Message):
     if is_owner(m):
-        await m.answer(MENU_TEXT, parse_mode="HTML", reply_markup=main_inline())
+        await m.answer(menu_text(), parse_mode="HTML", reply_markup=main_inline())
+    else:
+        if not secretary_connected():
+            await m.answer(connect_instruction_text(), parse_mode="HTML")
+            return
+        await m.answer(menu_text(), parse_mode="HTML")
 
 @dp.message(Command("admin"))
 async def cmd_admin(m: types.Message):
@@ -313,8 +346,17 @@ async def cmd_admin(m: types.Message):
         return
     await m.answer(admin_panel_text(), parse_mode="HTML")
 
+@dp.message(Command("admin_help"))
+async def cmd_admin_help(m: types.Message):
+    if not is_owner(m):
+        return
+    await m.answer(ADMIN_COMMANDS_TEXT, parse_mode="HTML")
+
 @dp.message(Command("help"))
 async def cmd_help(m: types.Message):
+    if not secretary_connected() and not is_owner(m):
+        await m.answer(connect_instruction_text(), parse_mode="HTML")
+        return
     await m.answer(commands_text(is_owner(m)), parse_mode="HTML",
                    reply_markup=commands_kb(is_owner(m)))
 
@@ -324,9 +366,17 @@ async def cmd_myid(m: types.Message):
 
 @dp.message(Command("status"))
 async def cmd_status(m: types.Message):
-    state = "✅ ВКЛЮЧЁН" if settings["enabled"] else "🛑 ВЫКЛЮЧЕН"
-    base = f"📊 Автоответчик: {state}\n📝 Автоответов: {len(settings['replies'])}\n"
-    if settings["conns"]:
+    if not secretary_connected() and not is_owner(m):
+        await m.answer(connect_instruction_text(), parse_mode="HTML")
+        return
+    p = get_profile(m.from_user.id) if not is_owner(m) else None
+    if is_owner(m):
+        state = "✅ ВКЛЮЧЁН" if settings["enabled"] else "🛑 ВЫКЛЮЧЕН"
+        base = f"📊 Автоответчик: {state}\n📝 Автоответов: {len(settings['replies'])}\n"
+    else:
+        state = "✅ ВКЛЮЧЁН" if p["enabled"] else "🛑 ВЫКЛЮЧЕН"
+        base = f"📊 Твой автоответчик: {state}\n📝 Твоих автоответов: {len(p['replies'])}\n"
+    if secretary_connected():
         base += f"🔌 Business-секретарь: ✅ подключён ({len(settings['conns'])})"
         await m.answer(base, parse_mode="HTML")
     else:
@@ -334,12 +384,12 @@ async def cmd_status(m: types.Message):
 
 @dp.message(Command("connect"))
 async def cmd_connect(m: types.Message):
-    if settings["conns"]:
+    if secretary_connected():
         lines = []
         for cid, c in settings["conns"].items():
             state = "✅ активен" if c["enabled"] else "🛑 отключён"
             lines.append(f"• {c['name']} — {state} (с {c['date']})")
-        await m.answer("🔌 <b>Секретарь уже подключён:</b>\n\n" + "\n".join(lines), parse_mode="HTML")
+        await m.answer("🔌 <b>Секретарь подключён:</b>\n\n" + "\n".join(lines), parse_mode="HTML")
         return
     await m.answer(connect_instruction_text(), parse_mode="HTML")
 
@@ -397,12 +447,14 @@ async def cmd_conns(m: types.Message):
 
 @dp.message(Command("list"))
 async def cmd_list(m: types.Message):
-    if not settings["replies"]:
+    p = get_profile(m.from_user.id) if not is_owner(m) else None
+    replies = settings["replies"] if is_owner(m) else p["replies"]
+    if not replies:
         await m.answer("📝 Автоответов пока нет. Напиши фразу — она добавится.")
         return
-    lines = "\n".join(f"{i}. {t}" for i, t in enumerate(settings["replies"], 1))
+    lines = "\n".join(f"{i}. {t}" for i, t in enumerate(replies, 1))
     await m.answer(
-        f"📝 <b>Автоответы ({len(settings['replies'])}):</b>\n\n{lines}\n\n"
+        f"📝 <b>Автоответы ({len(replies)}):</b>\n\n{lines}\n\n"
         "🗑 Удалить: /del номер · 🧹 Очистить: /clear",
         parse_mode="HTML",
     )
@@ -413,29 +465,54 @@ async def cmd_del(m: types.Message, command: CommandObject):
         await m.answer("🗑 Напиши так: <code>/del 2</code>", parse_mode="HTML")
         return
     idx = int(command.args.strip()) - 1
-    if 0 <= idx < len(settings["replies"]):
-        removed = settings["replies"].pop(idx)
-        save_settings()
-        await m.answer(f"🗑 Удалил автоответ №{idx+1}:\n«{removed}»\n\nОсталось: {len(settings['replies'])}")
+    if is_owner(m):
+        replies = settings["replies"]
+        if 0 <= idx < len(replies):
+            removed = replies.pop(idx)
+            save_settings()
+            await m.answer(f"🗑 Удалил автоответ №{idx+1}:\n«{removed}»\n\nОсталось: {len(replies)}")
+            return
     else:
-        await m.answer(f"❌ Нет автоответа с номером {idx + 1}.")
+        p = get_profile(m.from_user.id)
+        replies = p["replies"]
+        if 0 <= idx < len(replies):
+            removed = replies.pop(idx)
+            save_settings()
+            await m.answer(f"🗑 Удалил автоответ №{idx+1}:\n«{removed}»\n\nОсталось: {len(replies)}")
+            return
+    await m.answer(f"❌ Нет автоответа с номером {idx + 1}.")
 
 @dp.message(Command("clear"))
 async def cmd_clear(m: types.Message):
-    count = len(settings["replies"])
-    settings["replies"] = []
-    save_settings()
-    await m.answer(f"🧹 Удалил все автоответы ({count} шт.).")
+    if is_owner(m):
+        count = len(settings["replies"])
+        settings["replies"] = []
+        save_settings()
+        await m.answer(f"🧹 Удалил все автоответы ({count} шт.).")
+    else:
+        p = get_profile(m.from_user.id)
+        count = len(p["replies"])
+        p["replies"] = []
+        save_settings()
+        await m.answer(f"🧹 Удалил все твои автоответы ({count} шт.).")
 
 @dp.message(Command("on"))
 async def cmd_on(m: types.Message):
-    settings["enabled"] = True
+    if is_owner(m):
+        settings["enabled"] = True
+    else:
+        p = get_profile(m.from_user.id)
+        p["enabled"] = True
     save_settings()
     await m.answer("✅ Автоответчик включён!")
 
 @dp.message(Command("off"))
 async def cmd_off(m: types.Message):
-    settings["enabled"] = False
+    if is_owner(m):
+        settings["enabled"] = False
+    else:
+        p = get_profile(m.from_user.id)
+        p["enabled"] = False
     save_settings()
     await m.answer("🛑 Автоответчик выключен.")
 
@@ -443,15 +520,22 @@ async def cmd_off(m: types.Message):
 @dp.message(F.text == "🏠 Домой")
 async def kb_home(m: types.Message):
     if is_owner(m):
-        await m.answer(MENU_TEXT, parse_mode="HTML", reply_markup=main_inline())
+        await m.answer(menu_text(), parse_mode="HTML", reply_markup=main_inline())
+    else:
+        await m.answer(menu_text(), parse_mode="HTML")
 
 @dp.message(F.text == "⬅️ Назад")
 async def kb_back(m: types.Message):
     if is_owner(m):
-        await m.answer(MENU_TEXT, parse_mode="HTML", reply_markup=main_inline())
+        await m.answer(menu_text(), parse_mode="HTML", reply_markup=main_inline())
+    else:
+        await m.answer(menu_text(), parse_mode="HTML")
 
 @dp.message(F.text == "📋 Команды")
 async def kb_commands(m: types.Message):
+    if not secretary_connected() and not is_owner(m):
+        await m.answer(connect_instruction_text(), parse_mode="HTML")
+        return
     await m.answer(commands_text(is_owner(m)), parse_mode="HTML",
                    reply_markup=commands_kb(is_owner(m)))
 
@@ -473,7 +557,7 @@ async def kb_donate(m: types.Message):
 @dp.callback_query(F.data == "back_main")
 async def cb_back(c: types.CallbackQuery):
     await c.answer()
-    await c.message.edit_text(MENU_TEXT, parse_mode="HTML", reply_markup=main_inline())
+    await c.message.edit_text(menu_text(), parse_mode="HTML", reply_markup=main_inline())
 
 @dp.callback_query(F.data == "add_hint")
 async def cb_add(c: types.CallbackQuery):
@@ -492,7 +576,7 @@ async def cb_toggle(c: types.CallbackQuery):
     save_settings()
     state = "включён ✅" if settings["enabled"] else "выключен 🛑"
     await c.answer(f"Автоответчик {state}")
-    await c.message.edit_text(MENU_TEXT, parse_mode="HTML", reply_markup=main_inline())
+    await c.message.edit_text(menu_text(), parse_mode="HTML", reply_markup=main_inline())
 
 @dp.callback_query(F.data == "list_phrases")
 async def cb_list(c: types.CallbackQuery):
@@ -599,6 +683,8 @@ async def business_reply(m: types.Message):
         if is_banned(m.from_user.id):
             return
         if settings["enabled"] and settings["replies"]:
+            if not can_reply(m.from_user.id):
+                return
             await send_typing(m.chat.id, m.business_connection_id)
             try:
                 await bot.send_message(chat_id=m.chat.id, text=random.choice(settings["replies"]),
@@ -1095,9 +1181,15 @@ async def auto_reply(m: types.Message):
     remember_user(m)
     if is_banned(m.from_user.id):
         return
-    if settings["enabled"] and settings["replies"]:
+    if not secretary_connected():
+        await m.answer(connect_instruction_text(), parse_mode="HTML")
+        return
+    p = get_profile(m.from_user.id)
+    if p["enabled"] and p["replies"]:
+        if not can_reply(m.from_user.id):
+            return
         await send_typing(m.chat.id)
-        await m.answer(random.choice(settings["replies"]))
+        await m.answer(random.choice(p["replies"]))
 
 app = Flask(__name__)
 
