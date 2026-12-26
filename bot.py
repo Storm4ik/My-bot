@@ -44,6 +44,15 @@ dp = Dispatcher()
 def is_owner(m) -> bool:
     return OWNER_ID and m.from_user.id == OWNER_ID
 
+async def send_typing(chat_id, conn_id=None):
+    # Показывает "печатает..." в чате, пока бот готовит ответ
+    try:
+        await bot.send_chat_action(
+            chat_id=chat_id, action="typing", business_connection_id=conn_id
+        )
+    except Exception:
+        pass
+
 def remember_user(m):
     uid = str(m.from_user.id)
     u = settings["users"].get(uid, {"name": m.from_user.first_name, "count": 0})
@@ -139,11 +148,12 @@ async def cmd_users(m: types.Message):
 def users_keyboard():
     rows = []
     for uid, u in settings["users"].items():
-        mark = "🚫 (забанен)" if int(uid) in settings["banned"] else "🚫"
-        rows.append([types.InlineKeyboardButton(
-            text=f"{mark} {u['name']} ({uid})",
-            callback_data=f"ban:{uid}" if int(uid) not in settings["banned"] else f"noop",
-        )])
+        if int(uid) in settings["banned"]:
+            rows.append([types.InlineKeyboardButton(
+                text=f"🚫 {u['name']} ({uid}) — забанен", callback_data="noop")])
+        else:
+            rows.append([types.InlineKeyboardButton(
+                text=f"🚫 {u['name']} ({uid})", callback_data=f"ban:{uid}")])
     return types.InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 def send_users_text():
@@ -436,7 +446,7 @@ async def paid(m: types.Message):
 @dp.business_connection()
 async def on_business_connection(conn: types.BusinessConnection):
     settings["conns"][conn.id] = {
-        "name": conn.first_name or "Хозяин",
+        "name": (conn.user.first_name if conn.user else None) or "Хозяин",
         "enabled": bool(conn.is_enabled),
         "date": conn.date.strftime("%d.%m.%Y %H:%M"),
     }
@@ -472,6 +482,7 @@ async def auto_reply(m: types.Message):
     if is_banned(m.from_user.id):
         return
     if settings["enabled"] and settings["replies"]:
+        await send_typing(m.chat.id)
         await m.answer(random.choice(settings["replies"]))
 
 @dp.business_message()
@@ -480,6 +491,7 @@ async def business_reply(m):
         return
     remember_user(m)
     if settings["enabled"] and settings["replies"]:
+        await send_typing(m.chat.id, m.business_connection_id)
         try:
             await bot.send_message(
                 chat_id=m.chat.id,
