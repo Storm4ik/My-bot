@@ -170,7 +170,6 @@ def remember_user(m):
 def is_banned(uid) -> bool:
     return int(uid) in settings["banned"]
 
-# ---------- ФОРМАТИРОВАНИЕ (несколько в одном сообщении) ----------
 FMT_TAGS = {
     "bold": ("<b>", "</b>"),
     "italic": ("<i>", "</i>"),
@@ -200,7 +199,6 @@ def parse_formats(text: str) -> str:
             parts.append(content)
     return " ".join(parts) if parts else text
 
-# ---------- ГРУППЫ КОМАНД ----------
 GROUPS = {
     "base": {
         "title": "👤 Базовые",
@@ -343,7 +341,6 @@ def commands_kb(is_owner_user: bool) -> types.InlineKeyboardMarkup:
         )])
     return types.InlineKeyboardMarkup(inline_keyboard=rows)
 
-# ---------- КЛАВИАТУРЫ ----------
 def bottom_keyboard():
     return ReplyKeyboardMarkup(
         keyboard=[
@@ -362,17 +359,16 @@ def menu_text() -> str:
 def main_inline():
     track = "🟢" if settings.get("track_edits", True) else "🔴"
     return types.InlineKeyboardMarkup(inline_keyboard=[
-        [
-            types.InlineKeyboardButton(
-                text=f"🗑 Удалённые/изменённые {track}",
-                callback_data="toggle_track"
-            ),
-        ],
-        [
-            types.InlineKeyboardButton(text="→A Авто текст", callback_data="autotext"),
-            types.InlineKeyboardButton(text="⭐ Поддержать проект", callback_data="donate"),
-        ],
-        [types.InlineKeyboardButton(text="↩ Назад", callback_data="back_main")],
+        [types.InlineKeyboardButton(text="✍️ Добавить автоответ", callback_data="add_hint")],
+        [types.InlineKeyboardButton(
+            text="🟢 ON" if settings["enabled"] else "🔴 OFF",
+            callback_data="toggle")],
+        [types.InlineKeyboardButton(text="📝 Список автоответов", callback_data="list_phrases")],
+        [types.InlineKeyboardButton(
+            text=f"🗑 Удалённые/изменённые {track}",
+            callback_data="toggle_track")],
+        [types.InlineKeyboardButton(text="📋 Все команды", callback_data="commands")],
+        [types.InlineKeyboardButton(text="⭐ Поддержать проект", callback_data="donate")],
     ])
 
 START_TEXT = (
@@ -425,7 +421,6 @@ def connect_instruction_text() -> str:
         "✅ После подключения бот начнёт видеть входящие сообщения и правки от собеседников."
     )
 
-# ---------- КОМАНДЫ ----------
 @dp.message(Command("start"))
 async def cmd_start(m: types.Message):
     if is_owner(m):
@@ -641,7 +636,6 @@ async def cmd_off(m: types.Message):
     save_settings()
     await m.answer("🛑 Автоответчик выключен.")
 
-# ---------- КНОПКИ НИЖНЕЙ КЛАВИАТУРЫ ----------
 @dp.message(F.text == "🏠 Домой")
 async def kb_home(m: types.Message):
     if is_owner(m):
@@ -686,10 +680,20 @@ async def kb_donate(m: types.Message):
     except Exception:
         logging.exception("Не удалось отправить счёт")
 
-# ---------- CALLBACKS ----------
 @dp.callback_query(F.data == "back_main")
 async def cb_back(c: types.CallbackQuery):
     await c.answer()
+    await c.message.edit_text(menu_text(), parse_mode="HTML", reply_markup=main_inline())
+
+@dp.callback_query(F.data == "toggle")
+async def cb_toggle(c: types.CallbackQuery):
+    if not owner_cb(c):
+        await c.answer("⛔ Только для создателя", show_alert=True)
+        return
+    settings["enabled"] = not settings["enabled"]
+    save_settings()
+    state = "включён ✅" if settings["enabled"] else "выключен 🛑"
+    await c.answer(f"Автоответчик {state}")
     await c.message.edit_text(menu_text(), parse_mode="HTML", reply_markup=main_inline())
 
 @dp.callback_query(F.data == "toggle_track")
@@ -703,10 +707,45 @@ async def cb_toggle_track(c: types.CallbackQuery):
     await c.answer(f"Уведомления {state}")
     await c.message.edit_text(menu_text(), parse_mode="HTML", reply_markup=main_inline())
 
-@dp.callback_query(F.data == "autotext")
-async def cb_autotext(c: types.CallbackQuery):
+@dp.callback_query(F.data == "add_hint")
+async def cb_add(c: types.CallbackQuery):
+    if not owner_cb(c):
+        await c.answer("⛔ Только для создателя", show_alert=True)
+        return
     await c.answer()
-    await c.message.answer("→A Авто текст — напиши /list, чтобы настроить автоответы.")
+    await c.message.answer("✍️ Напиши фразу — она станет автоответом для собеседников.")
+
+@dp.callback_query(F.data == "list_phrases")
+async def cb_list(c: types.CallbackQuery):
+    await c.answer()
+    if not settings["replies"]:
+        await c.message.answer("📝 Автоответов пока нет.")
+        return
+    lines = "\n".join(f"{i}. {t}" for i, t in enumerate(settings["replies"], 1))
+    await c.message.answer(
+        f"📝 <b>Автоответы ({len(settings['replies'])}):</b>\n\n{lines}\n\n"
+        "🗑 Удалить: /del номер · 🧹 Очистить: /clear",
+        parse_mode="HTML",
+    )
+
+@dp.callback_query(F.data == "commands")
+async def cb_commands(c: types.CallbackQuery):
+    await c.answer()
+    await c.message.answer(commands_text(is_owner(c)), parse_mode="HTML",
+                           reply_markup=commands_kb(is_owner(c)))
+
+@dp.callback_query(F.data.startswith("grp:"))
+async def cb_group_toggle(c: types.CallbackQuery):
+    key = c.data.split(":", 1)[1]
+    hidden = settings.setdefault("hidden_groups", [])
+    if key in hidden:
+        hidden.remove(key)
+    else:
+        hidden.append(key)
+    save_settings()
+    await c.answer("Группа скрыта" if key in hidden else "Группа показана")
+    await c.message.edit_text(commands_text(is_owner(c)), parse_mode="HTML",
+                              reply_markup=commands_kb(is_owner(c)))
 
 @dp.callback_query(F.data == "donate")
 async def cb_donate(c: types.CallbackQuery):
@@ -731,7 +770,6 @@ async def pre_checkout(q: types.PreCheckoutQuery):
 async def paid(m: types.Message):
     await m.answer("⭐ Спасибо за поддержку! 🚀")
 
-# ---------- BUSINESS ----------
 @dp.business_connection()
 async def on_business_connection(conn: types.BusinessConnection):
     settings["conns"][conn.id] = {
@@ -758,7 +796,6 @@ async def business_reply(m: types.Message):
     if is_owner(m) and m.text and m.text.startswith("."):
         text = m.text.strip()
 
-        # --- несколько форматов в одном сообщении ---
         if re.match(r"^\.(bold|italic|mono|underline|strike|quote|spoiler|fb|fi|fm|fu|fst|fq|fsp)\b", text):
             result = parse_formats(text)
             await send_typing(m.chat.id, m.business_connection_id)
@@ -978,7 +1015,6 @@ async def business_reply(m: types.Message):
             await biz_animate(m, frames, delay=0.3)
             return
 
-        # --- остальные команды в Business-чате ---
         if text.startswith(".spam"):
             parts = text.split(maxsplit=2)
             if len(parts) >= 3:
@@ -1149,7 +1185,6 @@ async def on_edited(m: types.Message):
     except Exception:
         logging.exception("Не удалось отправить уведомление об изменении")
 
-# ---------- КОМАНДЫ С ТОЧКОЙ В ЛС С БОТОМ ----------
 @dp.message(F.text.regex(r"^\.(bold|italic|mono|underline|strike|quote|spoiler|fb|fi|fm|fu|fst|fq|fsp)\b"))
 async def cmd_formats(m: types.Message):
     await send_typing(m.chat.id)
@@ -1536,7 +1571,6 @@ async def cmd_autochatstop(m: types.Message):
     save_settings()
     await m.answer("❌ Автоответчик чата выключен.")
 
-# ---------- AUTO REPLY В ЛС С БОТОМ ----------
 @dp.message()
 async def auto_reply(m: types.Message):
     chat_key = f"{m.chat.id}:{m.message_id}"
