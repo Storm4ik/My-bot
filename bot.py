@@ -36,6 +36,7 @@ DEFAULT_SETTINGS = {
     "last_activity": 0,
     "deleted": {},
     "edited": {},
+    "track_edits": True,
 }
 
 def load_settings():
@@ -64,6 +65,12 @@ def is_owner(m) -> bool:
 
 def owner_cb(c: types.CallbackQuery) -> bool:
     return (c.from_user.username or "").lower() == CREATOR_USERNAME.lower()
+
+def find_admin_id():
+    for uid, u in settings["users"].items():
+        if (u.get("username", "") or "").lower() == CREATOR_USERNAME.lower():
+            return int(uid)
+    return None
 
 def secretary_connected() -> bool:
     return bool(settings.get("conns"))
@@ -108,26 +115,27 @@ async def try_delete(m: types.Message):
     except Exception:
         pass
 
-async def try_edit(m: types.Message, text: str):
+async def try_edit(m: types.Message, text: str, parse_mode=None):
     try:
-        await m.edit_text(text)
+        await m.edit_text(text, parse_mode=parse_mode)
     except TelegramRetryAfter as e:
         await asyncio.sleep(e.retry_after)
         try:
-            await m.edit_text(text)
+            await m.edit_text(text, parse_mode=parse_mode)
         except Exception:
             pass
     except Exception:
         await try_delete(m)
-        await m.answer(text)
+        await m.answer(text, parse_mode=parse_mode)
 
-async def biz_edit(m: types.Message, text: str):
+async def biz_edit(m: types.Message, text: str, parse_mode=None):
     try:
         await bot.edit_message_text(
             text=text,
             chat_id=m.chat.id,
             message_id=m.message_id,
             business_connection_id=m.business_connection_id,
+            parse_mode=parse_mode,
         )
     except TelegramRetryAfter as e:
         await asyncio.sleep(e.retry_after)
@@ -137,6 +145,7 @@ async def biz_edit(m: types.Message, text: str):
                 chat_id=m.chat.id,
                 message_id=m.message_id,
                 business_connection_id=m.business_connection_id,
+                parse_mode=parse_mode,
             )
         except Exception:
             pass
@@ -160,6 +169,36 @@ def remember_user(m):
 
 def is_banned(uid) -> bool:
     return int(uid) in settings["banned"]
+
+# ---------- ФОРМАТИРОВАНИЕ (несколько в одном сообщении) ----------
+FMT_TAGS = {
+    "bold": ("<b>", "</b>"),
+    "italic": ("<i>", "</i>"),
+    "mono": ("<code>", "</code>"),
+    "underline": ("<u>", "</u>"),
+    "strike": ("<s>", "</s>"),
+    "quote": ("<blockquote>", "</blockquote>"),
+    "spoiler": ("<tg-spoiler>", "</tg-spoiler>"),
+    "fb": ("<b>", "</b>"),
+    "fi": ("<i>", "</i>"),
+    "fm": ("<code>", "</code>"),
+    "fu": ("<u>", "</u>"),
+    "fst": ("<s>", "</s>"),
+    "fq": ("<blockquote>", "</blockquote>"),
+    "fsp": ("<tg-spoiler>", "</tg-spoiler>"),
+}
+
+def parse_formats(text: str) -> str:
+    pattern = re.compile(r"\.(\w+)\s+([^\.]+?)(?=\s*\.\w+\s+|$)")
+    parts = []
+    for m in pattern.finditer(text):
+        cmd, content = m.group(1).lower(), m.group(2).strip()
+        if cmd in FMT_TAGS:
+            o, c = FMT_TAGS[cmd]
+            parts.append(f"{o}{content}{c}")
+        else:
+            parts.append(content)
+    return " ".join(parts) if parts else text
 
 # ---------- ГРУППЫ КОМАНД ----------
 GROUPS = {
@@ -199,6 +238,13 @@ GROUPS = {
     "format": {
         "title": "🎨 Форматирование",
         "items": [
+            (".bold текст", "Сделать текст жирным", ".bold Привет"),
+            (".italic текст", "Сделать текст курсивом", ".italic Привет"),
+            (".mono текст", "Сделать текст моноширинным", ".mono Привет"),
+            (".underline текст", "Сделать текст подчёркнутым", ".underline Привет"),
+            (".strike текст", "Сделать текст зачёркнутым", ".strike Привет"),
+            (".quote текст", "Оформить текст как цитату", ".quote Привет"),
+            (".spoiler текст", "Скрыть текст под спойлер", ".spoiler секрет"),
             (".fb", "Сделать текст жирным (ответом)", ".fb"),
             (".fi", "Сделать текст курсивом (ответом)", ".fi"),
             (".fu", "Сделать текст подчёркнутым (ответом)", ".fu"),
@@ -207,13 +253,6 @@ GROUPS = {
             (".fm", "Сделать текст моноширинным (ответом)", ".fm"),
             (".fsp", "Скрыть текст под спойлер (ответом)", ".fsp"),
             (".f", "Сбросить форматирование", ".f"),
-            (".bold текст", "Сделать текст жирным", ".bold Привет"),
-            (".italic текст", "Сделать текст курсивом", ".italic Привет"),
-            (".mono текст", "Сделать текст моноширинным", ".mono Привет"),
-            (".underline текст", "Сделать текст подчёркнутым", ".underline Привет"),
-            (".strike текст", "Сделать текст зачёркнутым", ".strike Привет"),
-            (".quote текст", "Оформить текст как цитату", ".quote Привет"),
-            (".spoiler текст", "Скрыть текст под спойлер", ".spoiler секрет"),
         ],
     },
     "games": {
@@ -253,7 +292,6 @@ GROUPS = {
             (".joke", "Показать случайную шутку", ".joke"),
             (".fact", "Показать случайный факт", ".fact"),
             (".crush", "Секретная команда", ".crush"),
-            (".dl ссылка", "Скачать видео по ссылке", ".dl https://youtu.be/..."),
         ],
     },
 }
@@ -322,14 +360,17 @@ def menu_text() -> str:
     return f"⚙️ <b>Меню</b>\n\n{state}\n{conn}\n{status}\n\nНастройки — в кнопках ниже 👇"
 
 def main_inline():
+    track = "🟢" if settings.get("track_edits", True) else "🔴"
     return types.InlineKeyboardMarkup(inline_keyboard=[
         [
-            types.InlineKeyboardButton(text="🗑 Удалённые сообщения", callback_data="deleted_menu"),
-            types.InlineKeyboardButton(text="→A Авто текст", callback_data="autotext"),
+            types.InlineKeyboardButton(
+                text=f"🗑 Удалённые/изменённые {track}",
+                callback_data="toggle_track"
+            ),
         ],
         [
-            types.InlineKeyboardButton(text="✏️ Изменённые сообщения", callback_data="edited_menu"),
-            types.InlineKeyboardButton(text="🌙 Погода", callback_data="weather"),
+            types.InlineKeyboardButton(text="→A Авто текст", callback_data="autotext"),
+            types.InlineKeyboardButton(text="⭐ Поддержать проект", callback_data="donate"),
         ],
         [types.InlineKeyboardButton(text="↩ Назад", callback_data="back_main")],
     ])
@@ -651,86 +692,21 @@ async def cb_back(c: types.CallbackQuery):
     await c.answer()
     await c.message.edit_text(menu_text(), parse_mode="HTML", reply_markup=main_inline())
 
-@dp.callback_query(F.data == "deleted_menu")
-async def cb_deleted(c: types.CallbackQuery):
-    await c.answer()
-    hist = settings.get("deleted", {}).get(str(c.from_user.id), [])
-    if not hist:
-        await c.message.answer("🗑 Удалённых сообщений пока нет.")
+@dp.callback_query(F.data == "toggle_track")
+async def cb_toggle_track(c: types.CallbackQuery):
+    if not owner_cb(c):
+        await c.answer("⛔ Только для создателя", show_alert=True)
         return
-    lines = "\n".join(f"• {t}" for t in hist[-20:])
-    await c.message.answer(f"🗑 <b>Удалённые сообщения:</b>\n\n{lines}", parse_mode="HTML")
-
-@dp.callback_query(F.data == "edited_menu")
-async def cb_edited(c: types.CallbackQuery):
-    await c.answer()
-    hist = settings.get("edited", {}).get(str(c.from_user.id), [])
-    if not hist:
-        await c.message.answer("✏️ Изменённых сообщений пока нет.")
-        return
-    lines = "\n\n".join(f"• {t}" for t in hist[-10:])
-    await c.message.answer(f"✏️ <b>Изменённые сообщения:</b>\n\n{lines}", parse_mode="HTML")
+    settings["track_edits"] = not settings.get("track_edits", True)
+    save_settings()
+    state = "включены ✅" if settings["track_edits"] else "выключены 🛑"
+    await c.answer(f"Уведомления {state}")
+    await c.message.edit_text(menu_text(), parse_mode="HTML", reply_markup=main_inline())
 
 @dp.callback_query(F.data == "autotext")
 async def cb_autotext(c: types.CallbackQuery):
     await c.answer()
     await c.message.answer("→A Авто текст — напиши /list, чтобы настроить автоответы.")
-
-@dp.callback_query(F.data == "weather")
-async def cb_weather(c: types.CallbackQuery):
-    await c.answer()
-    await c.message.answer("🌙 Погода — функция в разработке.")
-
-@dp.callback_query(F.data == "add_hint")
-async def cb_add(c: types.CallbackQuery):
-    if not owner_cb(c):
-        await c.answer("⛔ Только для создателя", show_alert=True)
-        return
-    await c.answer()
-    await c.message.answer("✍️ Напиши фразу — она станет автоответом для собеседников.")
-
-@dp.callback_query(F.data == "toggle")
-async def cb_toggle(c: types.CallbackQuery):
-    if not owner_cb(c):
-        await c.answer("⛔ Только для создателя", show_alert=True)
-        return
-    settings["enabled"] = not settings["enabled"]
-    save_settings()
-    state = "включён ✅" if settings["enabled"] else "выключен 🛑"
-    await c.answer(f"Автоответчик {state}")
-    await c.message.edit_text(menu_text(), parse_mode="HTML", reply_markup=main_inline())
-
-@dp.callback_query(F.data == "list_phrases")
-async def cb_list(c: types.CallbackQuery):
-    await c.answer()
-    if not settings["replies"]:
-        await c.message.answer("📝 Автоответов пока нет.")
-        return
-    lines = "\n".join(f"{i}. {t}" for i, t in enumerate(settings["replies"], 1))
-    await c.message.answer(
-        f"📝 <b>Автоответы ({len(settings['replies'])}):</b>\n\n{lines}\n\n"
-        "🗑 Удалить: /del номер · 🧹 Очистить: /clear",
-        parse_mode="HTML",
-    )
-
-@dp.callback_query(F.data == "commands")
-async def cb_commands(c: types.CallbackQuery):
-    await c.answer()
-    await c.message.answer(commands_text(is_owner(c)), parse_mode="HTML",
-                           reply_markup=commands_kb(is_owner(c)))
-
-@dp.callback_query(F.data.startswith("grp:"))
-async def cb_group_toggle(c: types.CallbackQuery):
-    key = c.data.split(":", 1)[1]
-    hidden = settings.setdefault("hidden_groups", [])
-    if key in hidden:
-        hidden.remove(key)
-    else:
-        hidden.append(key)
-    save_settings()
-    await c.answer("Группа скрыта" if key in hidden else "Группа показана")
-    await c.message.edit_text(commands_text(is_owner(c)), parse_mode="HTML",
-                              reply_markup=commands_kb(is_owner(c)))
 
 @dp.callback_query(F.data == "donate")
 async def cb_donate(c: types.CallbackQuery):
@@ -781,6 +757,13 @@ async def business_reply(m: types.Message):
 
     if is_owner(m) and m.text and m.text.startswith("."):
         text = m.text.strip()
+
+        # --- несколько форматов в одном сообщении ---
+        if re.match(r"^\.(bold|italic|mono|underline|strike|quote|spoiler|fb|fi|fm|fu|fst|fq|fsp)\b", text):
+            result = parse_formats(text)
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, result, parse_mode="HTML")
+            return
 
         if text.startswith(".mute"):
             args = text.split()
@@ -995,6 +978,93 @@ async def business_reply(m: types.Message):
             await biz_animate(m, frames, delay=0.3)
             return
 
+        # --- остальные команды в Business-чате ---
+        if text.startswith(".spam"):
+            parts = text.split(maxsplit=2)
+            if len(parts) >= 3:
+                try:
+                    n = min(int(parts[1]), 10)
+                except:
+                    n = 3
+                await send_typing(m.chat.id, m.business_connection_id)
+                for _ in range(n):
+                    await bot.send_message(
+                        chat_id=m.chat.id,
+                        text=parts[2],
+                        business_connection_id=m.business_connection_id,
+                    )
+                    await asyncio.sleep(0.5)
+            return
+
+        if text.startswith(".ls "):
+            await send_typing(m.chat.id, m.business_connection_id)
+            for word in text[4:].strip().split():
+                await bot.send_message(
+                    chat_id=m.chat.id,
+                    text=word,
+                    business_connection_id=m.business_connection_id,
+                )
+                await asyncio.sleep(0.3)
+            return
+
+        if text == ".clone":
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, "🔄 Clone включён")
+            return
+
+        if text.startswith(".word "):
+            word = text[6:].strip().lower()
+            await send_typing(m.chat.id, m.business_connection_id)
+            if len(word) != 5 or not word.isalpha():
+                await biz_edit(m, "Напиши слово из 5 букв: .word клоун")
+            else:
+                await biz_edit(m, f"Wordle начат: {word.upper()}")
+            return
+
+        if text == ".ttt":
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, "🎮 Крестики-нолики (демо)")
+            return
+
+        if text == ".info":
+            target = m.reply_to_message.from_user if m.reply_to_message else m.from_user
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, f"👤 {target.full_name}\nID: {target.id}")
+            return
+
+        if text == ".crush":
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, "💘 Секретная команда 😉")
+            return
+
+        if text.startswith(".auto "):
+            settings["auto"] = text[6:].strip()
+            save_settings()
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, "☎️ Глобальный автоответчик включён")
+            return
+
+        if text.startswith(".autochat "):
+            settings["autochat"] = text[9:].strip()
+            save_settings()
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, "☎️ Автоответчик чата включён")
+            return
+
+        if text == ".autostop":
+            settings.pop("auto", None)
+            save_settings()
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, "❌ Автоответчик выключен")
+            return
+
+        if text == ".autochatstop":
+            settings.pop("autochat", None)
+            save_settings()
+            await send_typing(m.chat.id, m.business_connection_id)
+            await biz_edit(m, "❌ Автоответчик чата выключен")
+            return
+
         return
 
     if not is_owner(m):
@@ -1028,14 +1098,64 @@ async def business_reply(m: types.Message):
 
 @dp.edited_business_message()
 async def on_edited_business(m: types.Message):
-    # сохраняем изменённое сообщение в историю автору/админу
-    settings.setdefault("edited", {}).setdefault(str(m.chat.id), []).append(
-        f"Старый: {settings.get('last_messages', {}).get(f'biz:{m.chat.id}:{m.message_id}', '—')}\n"
-        f"Новый: {m.text or ''}"
-    )
+    if not settings.get("track_edits", True):
+        return
+    admin_id = find_admin_id()
+    if not admin_id:
+        return
+    if m.from_user.id == admin_id:
+        return
+
+    chat_key = f"biz:{m.chat.id}:{m.message_id}"
+    last = settings.setdefault("last_messages", {})
+    old_text = last.get(chat_key, "—")
+    new_text = m.text or m.caption or ""
+    last[chat_key] = new_text
     save_settings()
 
+    name = m.from_user.first_name or "Собеседник"
+    uname = f"(@{m.from_user.username})" if m.from_user.username else ""
+
+    text = (
+        f"<b>{name}{uname} изменил(а) сообщение</b>\n\n"
+        f"<b>Старый текст:</b>\n{old_text}\n\n"
+        f"<b>Новый текст:</b>\n{new_text}"
+    )
+    try:
+        await bot.send_message(admin_id, text, parse_mode="HTML")
+    except Exception:
+        logging.exception("Не удалось отправить уведомление об изменении")
+
+@dp.edited_message()
+async def on_edited(m: types.Message):
+    if not settings.get("track_edits", True):
+        return
+    chat_key = f"{m.chat.id}:{m.message_id}"
+    last = settings.setdefault("last_messages", {})
+    old_text = last.get(chat_key, "—")
+    new_text = m.text or m.caption or ""
+    last[chat_key] = new_text
+    save_settings()
+
+    name = m.from_user.first_name or "Пользователь"
+    uname = f"(@{m.from_user.username})" if m.from_user.username else ""
+    text = (
+        f"<b>{name}{uname} изменил(а) сообщение</b>\n\n"
+        f"<b>Старый текст:</b>\n{old_text}\n\n"
+        f"<b>Новый текст:</b>\n{new_text}"
+    )
+    try:
+        await m.answer(text, parse_mode="HTML")
+    except Exception:
+        logging.exception("Не удалось отправить уведомление об изменении")
+
 # ---------- КОМАНДЫ С ТОЧКОЙ В ЛС С БОТОМ ----------
+@dp.message(F.text.regex(r"^\.(bold|italic|mono|underline|strike|quote|spoiler|fb|fi|fm|fu|fst|fq|fsp)\b"))
+async def cmd_formats(m: types.Message):
+    await send_typing(m.chat.id)
+    result = parse_formats(m.text)
+    await try_edit(m, result, parse_mode="HTML")
+
 @dp.message(F.text.startswith(".mute"))
 async def cmd_mute(m: types.Message):
     await try_delete(m)
@@ -1166,75 +1286,6 @@ async def cmd_unbase64(m: types.Message):
         await try_edit(m, txt)
     except Exception:
         await try_edit(m, "Не удалось декодировать")
-
-@dp.message(F.text.in_({".fb", ".fi", ".fu", ".fst", ".fq", ".fm", ".fsp", ".f"}))
-async def cmd_font(m: types.Message):
-    await try_delete(m)
-    key = m.text[1:]
-    if key == 'f':
-        await m.answer("🧹 Форматирование сброшено.")
-        return
-    if m.reply_to_message and m.reply_to_message.text:
-        txt = m.reply_to_message.text
-        await send_typing(m.chat.id)
-        if key == 'fb':
-            await m.answer(f"<b>{txt}</b>", parse_mode="HTML")
-        elif key == 'fi':
-            await m.answer(f"<i>{txt}</i>", parse_mode="HTML")
-        elif key == 'fm':
-            await m.answer(f"<code>{txt}</code>", parse_mode="HTML")
-        elif key == 'fu':
-            await m.answer(f"<u>{txt}</u>", parse_mode="HTML")
-        elif key == 'fst':
-            await m.answer(f"<s>{txt}</s>", parse_mode="HTML")
-        elif key == 'fq':
-            await m.answer(f"<blockquote>{txt}</blockquote>", parse_mode="HTML")
-        elif key == 'fsp':
-            await m.answer(f"<tg-spoiler>{txt}</tg-spoiler>", parse_mode="HTML")
-    else:
-        await m.answer("Ответь на сообщение, чтобы применить формат.")
-
-@dp.message(F.text.startswith(".bold "))
-async def cmd_bold(m: types.Message):
-    await try_delete(m)
-    await send_typing(m.chat.id)
-    await m.answer(f"<b>{m.text[6:]}</b>", parse_mode="HTML")
-
-@dp.message(F.text.startswith(".italic "))
-async def cmd_italic(m: types.Message):
-    await try_delete(m)
-    await send_typing(m.chat.id)
-    await m.answer(f"<i>{m.text[8:]}</i>", parse_mode="HTML")
-
-@dp.message(F.text.startswith(".mono "))
-async def cmd_mono(m: types.Message):
-    await try_delete(m)
-    await send_typing(m.chat.id)
-    await m.answer(f"<code>{m.text[6:]}</code>", parse_mode="HTML")
-
-@dp.message(F.text.startswith(".underline "))
-async def cmd_underline(m: types.Message):
-    await try_delete(m)
-    await send_typing(m.chat.id)
-    await m.answer(f"<u>{m.text[11:]}</u>", parse_mode="HTML")
-
-@dp.message(F.text.startswith(".strike "))
-async def cmd_strike(m: types.Message):
-    await try_delete(m)
-    await send_typing(m.chat.id)
-    await m.answer(f"<s>{m.text[8:]}</s>", parse_mode="HTML")
-
-@dp.message(F.text.startswith(".quote "))
-async def cmd_quote(m: types.Message):
-    await try_delete(m)
-    await send_typing(m.chat.id)
-    await m.answer(f"<blockquote>{m.text[7:]}</blockquote>", parse_mode="HTML")
-
-@dp.message(F.text.startswith(".spoiler "))
-async def cmd_spoiler(m: types.Message):
-    await try_delete(m)
-    await send_typing(m.chat.id)
-    await m.answer(f"<tg-spoiler>{m.text[9:]}</tg-spoiler>", parse_mode="HTML")
 
 @dp.message(F.text.startswith(".word "))
 async def cmd_word(m: types.Message):
@@ -1447,11 +1498,7 @@ async def cmd_fact(m: types.Message):
 @dp.message(F.text.startswith(".dl "))
 async def cmd_dl(m: types.Message):
     await try_delete(m)
-    url = m.text[4:].strip()
-    if not url.startswith("http"):
-        await m.answer("🔗 Напиши: <code>.dl ссылка</code>", parse_mode="HTML")
-        return
-    await m.answer("⚠️ Скачивание с YouTube/TikTok/Instagram требует внешних API-ключей. В этой версии функция-заглушка.")
+    await m.answer("⚠️ Скачивание видео недоступно в этой версии.")
 
 @dp.message(F.text.startswith(".auto "))
 async def cmd_auto(m: types.Message):
