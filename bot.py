@@ -16,7 +16,7 @@ SET_FILE = "settings.json"
 logging.basicConfig(level=logging.INFO)
 START_TIME = time.time()
 COOLDOWN_SECONDS = 30
-OFFLINE_TIMEOUT = 5 * 60   # 5 минут
+OFFLINE_TIMEOUT = 5 * 60
 ANIM_DELAY = 0.25
 
 DEFAULT_SETTINGS = {
@@ -34,6 +34,8 @@ DEFAULT_SETTINGS = {
     "last_messages": {},
     "cooldowns": {},
     "last_activity": 0,
+    "deleted": {},
+    "edited": {},
 }
 
 def load_settings():
@@ -150,10 +152,9 @@ async def biz_animate(m: types.Message, frames, delay: float = ANIM_DELAY):
 
 def remember_user(m):
     uid = str(m.from_user.id)
-    u = settings["users"].get(uid, {"name": m.from_user.first_name, "count": 0})
+    u = settings["users"].get(uid, {"name": m.from_user.first_name})
     u["name"] = m.from_user.first_name
     u["username"] = m.from_user.username or ""
-    u["count"] = u.get("count", 0) + 1
     settings["users"][uid] = u
     save_settings()
 
@@ -275,14 +276,22 @@ ADMIN_COMMANDS_TEXT = (
 def commands_text(is_owner_user: bool) -> str:
     hidden = settings.get("hidden_groups", [])
     parts = ["📋 <b>Все команды</b>\n"]
+
     for key, g in GROUPS.items():
         if key in hidden:
             parts.append(f"\n<b>{g['title']}</b> — <i>скрыто</i>")
             continue
-        lines = [f"\n<b>{g['title']}:</b>"]
+
+        block_lines = []
         for cmd, desc, ex in g["items"]:
-            lines.append(f"{cmd} — {desc} — <code>{ex}</code>")
-        parts.append("\n".join(lines))
+            block_lines.append(f"<b>{cmd}</b> — {desc}\nПример: <code>{ex}</code>")
+
+        block = "\n\n".join(block_lines)
+        parts.append(
+            f"\n<b>{g['title']}</b>\n"
+            f"<blockquote expandable>{block}</blockquote>"
+        )
+
     return "\n".join(parts)
 
 def commands_kb(is_owner_user: bool) -> types.InlineKeyboardMarkup:
@@ -314,31 +323,52 @@ def menu_text() -> str:
 
 def main_inline():
     return types.InlineKeyboardMarkup(inline_keyboard=[
-        [types.InlineKeyboardButton(text="✍️ Добавить автоответ", callback_data="add_hint")],
-        [types.InlineKeyboardButton(
-            text="🟢 ON" if settings["enabled"] else "🔴 OFF",
-            callback_data="toggle")],
-        [types.InlineKeyboardButton(text="📝 Список автоответов", callback_data="list_phrases")],
-        [types.InlineKeyboardButton(text="📋 Все команды", callback_data="commands")],
-        [types.InlineKeyboardButton(text="⭐ Поддержать проект", callback_data="donate")],
+        [
+            types.InlineKeyboardButton(text="🗑 Удалённые сообщения", callback_data="deleted_menu"),
+            types.InlineKeyboardButton(text="→A Авто текст", callback_data="autotext"),
+        ],
+        [
+            types.InlineKeyboardButton(text="✏️ Изменённые сообщения", callback_data="edited_menu"),
+            types.InlineKeyboardButton(text="🌙 Погода", callback_data="weather"),
+        ],
+        [types.InlineKeyboardButton(text="↩ Назад", callback_data="back_main")],
     ])
+
+START_TEXT = (
+    "Доброе утро, {name}! 🌶️\n\n"
+    "ИИ-помощник прямо в чатах.\n"
+    "Присылаю вам удалённые или изменённые сообщения.\n"
+    "Сохраняю исчезающие фото, голосовые и видео."
+)
 
 def admin_panel_text():
     if not settings["users"]:
-        users_block = "👥 Пока никто не писал боту."
+        users_block = "👥 Пока никто не заходил в бота."
     else:
         lines = []
         for uid, u in settings["users"].items():
             ban = " 🚫" if int(uid) in settings["banned"] else ""
-            lines.append(f"• {u['name']} — ID <code>{uid}</code> ({u['count']} сообщ.){ban}")
+            uname = f" (@{u.get('username')})" if u.get("username") else ""
+            lines.append(f"• {u['name']}{uname} — ID <code>{uid}</code>{ban}")
         users_block = "👥 <b>Пользователи:</b>\n" + "\n".join(lines)
+
+    if not settings["conns"]:
+        conns_block = "🔌 Секретарь: никто не подключил."
+    else:
+        lines = []
+        for cid, c in settings["conns"].items():
+            state = "✅" if c["enabled"] else "🛑"
+            lines.append(f"• {state} {c['name']} — с {c['date']}")
+        conns_block = "🔌 <b>Подключили как секретаря:</b>\n" + "\n".join(lines)
+
     return (
         "🛡 <b>Админ-панель</b>\n\n"
         f"{users_block}\n\n"
+        f"{conns_block}\n\n"
         "Команды:\n"
         "/ban ID — забанить\n"
         "/unban ID — разбанить\n"
-        "/users — обновить список"
+        "/users — обновить"
     )
 
 def connect_instruction_text() -> str:
@@ -360,8 +390,13 @@ async def cmd_start(m: types.Message):
     if is_owner(m):
         touch_activity()
         await send_typing(m.chat.id)
-        await m.answer(menu_text(), parse_mode="HTML", reply_markup=main_inline())
-        await m.answer("Клавиатура включена 👇", reply_markup=bottom_keyboard())
+        try:
+            with open("start.jpg", "rb") as f:
+                await m.answer_photo(f)
+        except Exception:
+            pass
+        await m.answer(START_TEXT.format(name=m.from_user.first_name),
+                       parse_mode="HTML", reply_markup=main_inline())
         return
     remember_user(m)
     if is_banned(m.from_user.id):
@@ -498,14 +533,8 @@ async def cmd_unban(m: types.Message, command: CommandObject):
 async def cmd_conns(m: types.Message):
     if not is_owner(m):
         return
-    if not settings["conns"]:
-        await m.answer("🔗 Подключений ещё нет.")
-        return
-    lines = []
-    for cid, c in settings["conns"].items():
-        state = "✅ активен" if c["enabled"] else "🛑 отключён"
-        lines.append(f"• {c['name']} — {state} (с {c['date']})")
-    await m.answer("🔗 <b>Подключения секретаря:</b>\n\n" + "\n".join(lines), parse_mode="HTML")
+    await send_typing(m.chat.id)
+    await m.answer(admin_panel_text(), parse_mode="HTML")
 
 @dp.message(Command("list"))
 async def cmd_list(m: types.Message):
@@ -622,6 +651,36 @@ async def cb_back(c: types.CallbackQuery):
     await c.answer()
     await c.message.edit_text(menu_text(), parse_mode="HTML", reply_markup=main_inline())
 
+@dp.callback_query(F.data == "deleted_menu")
+async def cb_deleted(c: types.CallbackQuery):
+    await c.answer()
+    hist = settings.get("deleted", {}).get(str(c.from_user.id), [])
+    if not hist:
+        await c.message.answer("🗑 Удалённых сообщений пока нет.")
+        return
+    lines = "\n".join(f"• {t}" for t in hist[-20:])
+    await c.message.answer(f"🗑 <b>Удалённые сообщения:</b>\n\n{lines}", parse_mode="HTML")
+
+@dp.callback_query(F.data == "edited_menu")
+async def cb_edited(c: types.CallbackQuery):
+    await c.answer()
+    hist = settings.get("edited", {}).get(str(c.from_user.id), [])
+    if not hist:
+        await c.message.answer("✏️ Изменённых сообщений пока нет.")
+        return
+    lines = "\n\n".join(f"• {t}" for t in hist[-10:])
+    await c.message.answer(f"✏️ <b>Изменённые сообщения:</b>\n\n{lines}", parse_mode="HTML")
+
+@dp.callback_query(F.data == "autotext")
+async def cb_autotext(c: types.CallbackQuery):
+    await c.answer()
+    await c.message.answer("→A Авто текст — напиши /list, чтобы настроить автоответы.")
+
+@dp.callback_query(F.data == "weather")
+async def cb_weather(c: types.CallbackQuery):
+    await c.answer()
+    await c.message.answer("🌙 Погода — функция в разработке.")
+
 @dp.callback_query(F.data == "add_hint")
 async def cb_add(c: types.CallbackQuery):
     if not owner_cb(c):
@@ -734,14 +793,14 @@ async def business_reply(m: types.Message):
             settings["mutes"][f"{m.chat.id}:all"] = until
             save_settings()
             await send_typing(m.chat.id, m.business_connection_id)
-            await biz_edit(m, "🔇 Мут включён.")
+            await biz_edit(m, "Ты изменил(а): .mute\nБот удаляет следующие сообщения.")
             return
 
         if text == ".unmute":
             settings["mutes"].pop(f"{m.chat.id}:all", None)
             save_settings()
             await send_typing(m.chat.id, m.business_connection_id)
-            await biz_edit(m, "🔊 Мут снят.")
+            await biz_edit(m, "Ты изменил(а): .unmute\nУдаление сообщений отменено.")
             return
 
         if text == ".emoji":
@@ -952,6 +1011,8 @@ async def business_reply(m: types.Message):
         remember_user(m)
         if is_banned(m.from_user.id):
             return
+        settings.setdefault("deleted", {}).setdefault(str(m.chat.id), []).append(m.text or "")
+        save_settings()
         if settings["enabled"] and settings["replies"] and is_offline():
             if not can_reply(m.from_user.id):
                 return
@@ -964,6 +1025,15 @@ async def business_reply(m: types.Message):
                 )
             except Exception:
                 logging.exception("business reply failed")
+
+@dp.edited_business_message()
+async def on_edited_business(m: types.Message):
+    # сохраняем изменённое сообщение в историю автору/админу
+    settings.setdefault("edited", {}).setdefault(str(m.chat.id), []).append(
+        f"Старый: {settings.get('last_messages', {}).get(f'biz:{m.chat.id}:{m.message_id}', '—')}\n"
+        f"Новый: {m.text or ''}"
+    )
+    save_settings()
 
 # ---------- КОМАНДЫ С ТОЧКОЙ В ЛС С БОТОМ ----------
 @dp.message(F.text.startswith(".mute"))
@@ -1313,10 +1383,10 @@ async def cmd_info(m: types.Message):
     await try_delete(m)
     target = m.reply_to_message.from_user if m.reply_to_message else m.from_user
     uid = str(target.id)
-    u = settings["users"].get(uid, {"name": target.first_name, "count": 0})
+    u = settings["users"].get(uid, {"name": target.first_name})
     await m.answer(
         f"👤 <b>Инфо:</b>\nИмя: {target.full_name}\nID: <code>{target.id}</code>\n"
-        f"Сообщений: {u.get('count', 0)}\nЗабанен: {'да' if int(uid) in settings['banned'] else 'нет'}",
+        f"Забанен: {'да' if int(uid) in settings['banned'] else 'нет'}",
         parse_mode="HTML",
     )
 
