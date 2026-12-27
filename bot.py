@@ -16,6 +16,7 @@ SET_FILE = "settings.json"
 logging.basicConfig(level=logging.INFO)
 START_TIME = time.time()
 COOLDOWN_SECONDS = 30
+OFFLINE_TIMEOUT = 5 * 60   # 5 минут
 ANIM_DELAY = 0.25
 
 DEFAULT_SETTINGS = {
@@ -32,6 +33,7 @@ DEFAULT_SETTINGS = {
     "hidden_groups": [],
     "last_messages": {},
     "cooldowns": {},
+    "last_activity": 0,
 }
 
 def load_settings():
@@ -81,6 +83,16 @@ def can_reply(uid) -> bool:
     settings["cooldowns"][key] = now
     save_settings()
     return True
+
+def touch_activity():
+    settings["last_activity"] = time.time()
+    save_settings()
+
+def is_offline() -> bool:
+    last = settings.get("last_activity", 0)
+    if not last:
+        return True
+    return (time.time() - last) >= OFFLINE_TIMEOUT
 
 async def send_typing(chat_id, conn_id=None):
     try:
@@ -297,7 +309,8 @@ def bottom_keyboard():
 def menu_text() -> str:
     state = "✅ Автоответчик включён" if settings["enabled"] else "🛑 Автоответчик выключен"
     conn = "✅ Секретарь подключён" if secretary_connected() else "⚠️ Секретарь не подключён"
-    return f"⚙️ <b>Меню</b>\n\n{state}\n{conn}\n\nНастройки — в кнопках ниже 👇"
+    status = "🌙 Ты офлайн" if is_offline() else "🟢 Ты онлайн"
+    return f"⚙️ <b>Меню</b>\n\n{state}\n{conn}\n{status}\n\nНастройки — в кнопках ниже 👇"
 
 def main_inline():
     return types.InlineKeyboardMarkup(inline_keyboard=[
@@ -345,6 +358,7 @@ def connect_instruction_text() -> str:
 @dp.message(Command("start"))
 async def cmd_start(m: types.Message):
     if is_owner(m):
+        touch_activity()
         await send_typing(m.chat.id)
         await m.answer(menu_text(), parse_mode="HTML", reply_markup=main_inline())
         await m.answer("Клавиатура включена 👇", reply_markup=bottom_keyboard())
@@ -365,6 +379,7 @@ async def cmd_start(m: types.Message):
 @dp.message(Command("menu"))
 async def cmd_menu(m: types.Message):
     if is_owner(m):
+        touch_activity()
         await send_typing(m.chat.id)
         await m.answer(menu_text(), parse_mode="HTML", reply_markup=main_inline())
     else:
@@ -413,6 +428,8 @@ async def cmd_status(m: types.Message):
     if is_owner(m):
         state = "✅ ВКЛЮЧЁН" if settings["enabled"] else "🛑 ВЫКЛЮЧЕН"
         base = f"📊 Автоответчик: {state}\n📝 Автоответов: {len(settings['replies'])}\n"
+        base += "🌙 Ты офлайн" if is_offline() else "🟢 Ты онлайн"
+        base += "\n"
     else:
         p = get_profile(m.from_user.id)
         state = "✅ ВКЛЮЧЁН" if p["enabled"] else "🛑 ВЫКЛЮЧЕН"
@@ -539,6 +556,7 @@ async def cmd_clear(m: types.Message):
 async def cmd_on(m: types.Message):
     if is_owner(m):
         settings["enabled"] = True
+        touch_activity()
     else:
         get_profile(m.from_user.id)["enabled"] = True
     save_settings()
@@ -556,6 +574,8 @@ async def cmd_off(m: types.Message):
 # ---------- КНОПКИ НИЖНЕЙ КЛАВИАТУРЫ ----------
 @dp.message(F.text == "🏠 Домой")
 async def kb_home(m: types.Message):
+    if is_owner(m):
+        touch_activity()
     await send_typing(m.chat.id)
     if is_owner(m):
         await m.answer(menu_text(), parse_mode="HTML", reply_markup=main_inline())
@@ -564,6 +584,8 @@ async def kb_home(m: types.Message):
 
 @dp.message(F.text == "⬅️ Назад")
 async def kb_back(m: types.Message):
+    if is_owner(m):
+        touch_activity()
     await send_typing(m.chat.id)
     if is_owner(m):
         await m.answer(menu_text(), parse_mode="HTML", reply_markup=main_inline())
@@ -694,6 +716,9 @@ async def business_reply(m: types.Message):
     chat_key = f"biz:{m.chat.id}:{m.message_id}"
     settings.setdefault("last_messages", {})[chat_key] = m.text or ""
     save_settings()
+
+    if is_owner(m):
+        touch_activity()
 
     if is_owner(m) and m.text and m.text.startswith("."):
         text = m.text.strip()
@@ -916,15 +941,18 @@ async def business_reply(m: types.Message):
     if not is_owner(m):
         if settings["mutes"].get(f"{m.chat.id}:all"):
             try:
-                await bot.delete_message(chat_id=m.chat.id, message_id=m.message_id,
-                                         business_connection_id=m.business_connection_id)
+                await bot.delete_message(
+                    chat_id=m.chat.id,
+                    message_id=m.message_id,
+                    business_connection_id=m.business_connection_id,
+                )
             except Exception:
                 logging.exception("delete failed")
             return
         remember_user(m)
         if is_banned(m.from_user.id):
             return
-        if settings["enabled"] and settings["replies"]:
+        if settings["enabled"] and settings["replies"] and is_offline():
             if not can_reply(m.from_user.id):
                 return
             await send_typing(m.chat.id, m.business_connection_id)
@@ -1185,34 +1213,33 @@ async def cmd_coin(m: types.Message):
 async def cmd_r_anim(m: types.Message):
     await try_delete(m)
     text = m.text[3:].strip()
-    msg = await m.answer("▫️")
-    for i in range(len(text) + 1):
+    msg = await m.answer(text[:1] if text else "▫️")
+    for i in range(2, len(text) + 1):
         if i % 3 == 0:
             await send_typing(m.chat.id)
-        await msg.edit_text(text[:i] or "▫️")
+        await msg.edit_text(text[:i])
         await asyncio.sleep(ANIM_DELAY)
 
 @dp.message(F.text.startswith(".a "))
 async def cmd_a_anim(m: types.Message):
     await try_delete(m)
     text = m.text[3:].strip()
-    msg = await m.answer("▫️")
-    for i in range(len(text) + 1):
+    msg = await m.answer(text[:1].center(len(text)) if text else "▫️")
+    for i in range(2, len(text) + 1):
         if i % 3 == 0:
             await send_typing(m.chat.id)
-        s = text[:i]
-        await msg.edit_text(s.center(len(text)) if s else "▫️")
+        await msg.edit_text(text[:i].center(len(text)))
         await asyncio.sleep(ANIM_DELAY)
 
 @dp.message(F.text.startswith(".g "))
 async def cmd_g_anim(m: types.Message):
     await try_delete(m)
     text = m.text[3:].strip()
-    msg = await m.answer("▫️")
-    for i in range(len(text) + 1):
+    msg = await m.answer("🌊 " + (text[:1] if text else ""))
+    for i in range(2, len(text) + 1):
         if i % 3 == 0:
             await send_typing(m.chat.id)
-        await msg.edit_text(("🌊 " + text[:i]) if i else "▫️")
+        await msg.edit_text("🌊 " + text[:i])
         await asyncio.sleep(ANIM_DELAY)
 
 @dp.message(F.text == ".love")
@@ -1400,6 +1427,7 @@ async def auto_reply(m: types.Message):
     save_settings()
 
     if is_owner(m):
+        touch_activity()
         if m.text and not m.text.startswith("."):
             settings["replies"].append(m.text)
             if not settings["enabled"]:
@@ -1421,7 +1449,7 @@ async def auto_reply(m: types.Message):
         await m.answer(connect_instruction_text(), parse_mode="HTML")
         return
     p = get_profile(m.from_user.id)
-    if p["enabled"] and p["replies"]:
+    if p["enabled"] and p["replies"] and is_offline():
         if not can_reply(m.from_user.id):
             return
         await send_typing(m.chat.id)
